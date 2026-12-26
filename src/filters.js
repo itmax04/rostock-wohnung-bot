@@ -46,7 +46,10 @@ export function districtOf(listing) {
   // «18106 Rostock, Schmarl» → «Schmarl»; «18057 Kröpeliner-Tor-Vorstadt» → «Kröpeliner-Tor-Vorstadt»
   const parts = (listing.address || '').split(',').map((s) => s.replace(/\(.*?\)/g, '').trim());
   const last = parts[parts.length - 1] || '';
-  const name = last.replace(/^\d{5}\s*/, '').replace(/^Rostock\s*-?\s*/, '').trim();
+  const name = last
+    .replace(/^\d{5}\s*/, '')
+    .replace(/^Rostock\s*-?\s*/, '')
+    .trim();
   return name && name !== 'Rostock' ? name : null;
 }
 
@@ -56,53 +59,87 @@ export function bruttokaltOf(listing) {
   return Math.round((listing.kalt + listing.nk) * 100) / 100;
 }
 
-/**
- * Проходит ли объявление порог Jobcenter. Возвращает причину отказа или null.
- * lenient: настоящие NK ещё будут загружены из карточки — пока проверяем только Kaltmiete.
- */
-function priceRejectReason(listing, lenient = false) {
-  const limit = SEARCH.bruttokaltLimit;
-  if (lenient && listing.kalt != null && listing.nk == null) {
-    return listing.kalt > limit ? `Kalt ${listing.kalt} € > ${limit} €` : null;
-  }
-  const brutto = bruttokaltOf(listing);
-  if (brutto != null) return brutto > limit ? `Bruttokalt ${brutto} € > ${limit} €` : null;
-
-  // Известна только сумма с отоплением (WIRO, или NK включают отопление).
-  if (listing.warm != null && (listing.kalt == null || listing.nkIncludesHeating)) {
-    return listing.warm > SEARCH.maxWarm ? `общая аренда ${listing.warm} € > ${SEARCH.maxWarm} €` : null;
-  }
-
-  if (listing.kalt != null) {
-    if (listing.size) {
-      const optimistic = listing.kalt + listing.size * SEARCH.optimisticNkPerSqm;
-      return optimistic > limit ? `Kalt ${listing.kalt} € + NK (оценка) > ${limit} €` : null;
-    }
-    return listing.kalt > SEARCH.fallbackMaxKalt ? `Kalt ${listing.kalt} € без площади и NK` : null;
-  }
-
-  // «Auf Anfrage» и т.п.: проверить нельзя. Исключение — FIDES, где цену не всегда удаётся разобрать.
-  return listing.allowNoPrice ? null : 'цена не указана';
+export function warmGuide(listing) {
+  const type = Object.keys(JOBCENTER.heatingPerSqmYear).find((t) => (listing.heatingType || '').includes(t));
+  const rate = JOBCENTER.heatingPerSqmYear[type] || JOBCENTER.defaultHeatingPerSqmYear;
+  return SEARCH.bruttokaltLimit + ((listing.size || SEARCH.defaultArea) * rate) / 12;
 }
 
-/**
- * Причина отказа или null, если объявление подходит.
- * @param {{ lenient?: boolean }} [options] lenient — до загрузки подробностей из карточки.
- */
-export function rejectReason(listing, { lenient = false } = {}) {
-  const bad = containsAny(`${listing.title} ${listing.description}`, BLACKLIST);
-  if (bad) return `стоп-слово «${bad}»`;
+function priceRejectReason(listing) {
+  const limit = SEARCH.bruttokaltLimit;
+  const brutto = bruttokaltOf(listing);
+  if (brutto != null) return brutto > limit ? 'Bruttokalt выше ориентира' : null;
+  if (listing.kalt != null) return listing.kalt > limit ? 'Kalt выше ориентира' : null;
+  const total = listing.warm ?? listing.unknownPrice;
+  if (total != null)
+    return total > Math.max(SEARCH.discoveryMax, warmGuide(listing)) ? 'за пределами поиска' : null;
+  return listing.allowNoPrice || SEARCH.allowUnknownPrice ? null : 'цена не указана';
+}
 
-  const rent = rentOf(listing);
-  // Меньше 100 € — почти всегда жильё «за ночь» для монтажников или ошибка в объявлении.
-  if (rent != null && rent < 100) return `цена ${rent} € (посуточно?)`;
+const months = [
+  'januar',
+  'februar',
+  'märz',
+  'april',
+  'mai',
+  'juni',
+  'juli',
+  'august',
+  'september',
+  'oktober',
+  'november',
+  'dezember',
+];
+export function moveIn(l) {
+  const text = (l.title || '') + '\n' + (l.description || '');
+  const raw =
+    l.availableFrom ||
+    text.match(
+      /(?:\bab\b|verfügbar ab|bezugsfrei ab|zum)\s*:?\s*(\d{1,2}\.\s*\d{1,2}\.\s*20\d\d|[a-zä]+ 20\d\d)/i,
+    )?.[1];
+  if (typeof raw !== 'string' || /früher|nach vereinbarung|oder eher/i.test(text)) return null;
+  const m = raw.trim().match(/^(\d{1,2})\.\s*(\d{1,2})\.\s*(20\d{2})/);
+  const month = raw
+    .trim()
+    .toLowerCase()
+    .match(/^([a-zä]+) (20\d\d)$/);
+  if (month && months.includes(month[1]))
+    return month[2] + '-' + String(months.indexOf(month[1]) + 1).padStart(2, '0') + '-01';
+  if (m) return m[3] + '-' + m[2].padStart(2, '0') + '-' + m[1].padStart(2, '0');
+  return raw.match(/^20\d\d-\d\d-\d\d/)?.[0] || null;
+}
 
-  const price = priceRejectReason(listing, lenient);
-  if (price) return price;
-
-  const zip = ((listing.address || '').match(/\b\d{5}\b/) || [])[0];
-  if (zip && !ROSTOCK_ZIPS.includes(zip)) return `не город Росток (${zip})`;
-  return null;
+export function rejectReason(listing) {
+  if (listing.removed) return 'снято с публикации';
+  if (SEARCH.moveBefore && moveIn(listing) >= SEARCH.moveBefore) return 'поздний въезд';
+  const text = [listing.title, listing.description]
+    .filter(Boolean)
+    .join('\n')
+    .replace(
+      /\b(?:kein(?:e|en|er)?|ohne|nicht)\s+(?:eine?\s+)?(?:wohnungstausch|tauschwohnung|tauschangebot|wg[- ]zimmer|wohngemeinschaft|ferienwohnung|zwischenmiete|monteure?|nur für (?:senioren|studenten|studierende))\b/gi,
+      '',
+    );
+  const bad = containsAny(text, BLACKLIST);
+  if (bad) return 'стоп-слово «' + bad + '»';
+  const wbs = text
+    .replace(/\(WBS\)/gi, ' ')
+    .replace(/\bwird\s+(?:dringend\s+)?benötigt/gi, 'benötigt')
+    .replace(
+      /\b(?:kein(?:e|en)?|ohne)\s+(?:wbs|wohnberechtigungsschein)\b|\b(?:wbs|wohnberechtigungsschein)\s*(?:ist|wird|:)?\s*nicht\s+(?:notwendig|erforderlich|nötig|benötigt)/gi,
+      '',
+    );
+  if (
+    SEARCH.requireNoWbs &&
+    /\b(?:nur\s+mit|ausschließlich mit|benötigen (?:sie )?(?:einen )?)\s*(?:wbs|wohnberechtigungsschein)\b|\b(?:wbs|wohnberechtigungsschein)[\s:-]*(?:ist\s+)?(?:zwingend\s+)?(?:erforderlich|notwendig|pflicht|nötig|voraussetzung|benötigt|ja\b)/i.test(
+      wbs,
+    )
+  )
+    return 'нужен WBS';
+  const rent = rentOf(listing) ?? listing.unknownPrice;
+  if (rent != null && rent > 0 && rent < 100) return 'возможно посуточно';
+  const zip = (listing.address || '').match(/\b\d{5}\b/)?.[0];
+  if (zip && !ROSTOCK_ZIPS.includes(zip)) return 'вне Ростока';
+  return priceRejectReason(listing);
 }
 
 /**
@@ -116,23 +153,27 @@ export function jobcenterCheck(listing) {
   const brutto = bruttokaltOf(listing);
   if (brutto != null) {
     const icon = brutto <= limit - 10 ? '🟢' : brutto <= limit ? '🟡' : '🔴';
-    return { icon, text: `Bruttokalt ${brutto} € (Kalt ${listing.kalt} + NK ${listing.nk}, по объявлению) — ${limitText}` };
+    return {
+      icon,
+      text: `Bruttokalt ${brutto} € (Kalt ${listing.kalt} + NK ${listing.nk}, по объявлению) — ${limitText}`,
+    };
   }
 
-  if (listing.warm != null && (listing.kalt == null || listing.nkIncludesHeating)) {
-    const icon = listing.warm <= SEARCH.maxWarm - 10 ? '🟢' : '🟡';
-    return { icon, text: `всего с отоплением ${listing.warm} € — лимит ≈${SEARCH.maxWarm} € (481,80 + отопление)` };
+  if (listing.unknownPrice != null) {
+    return { icon: '🟡', text: listing.unknownPrice + ' € в объявлении · уточните Kalt, NK и отопление' };
   }
-
+  if (listing.warm != null) {
+    const guide = warmGuide(listing);
+    return {
+      icon: '🟡',
+      text: listing.warm + ' € warm · ориентир ≈ ' + Math.round(guide) + ' € · уточните разбивку',
+    };
+  }
   if (listing.kalt != null) {
-    if (listing.size == null) return { icon: '🟡', text: `площадь и NK не указаны — ${limitText}, уточните NK` };
-    const nk = Math.round(listing.size * JOBCENTER.nebenkostenPerSqm);
-    const est = Math.round(listing.kalt + nk);
-    const icon = est <= limit - 10 ? '🟢' : '🟡';
-    return { icon, text: `≈${est} € Bruttokalt (NK ≈${nk} €, оценка — уточните) — ${limitText}` };
+    const left = (limit - listing.kalt).toFixed(2).replace('.', ',');
+    return { icon: '🟡', text: 'На NK без отопления остаётся ' + left + ' € · уточните расходы' };
   }
-
-  return { icon: '🟡', text: `цена не указана — ${limitText}` };
+  return { icon: '🟡', text: 'Уточните стоимость и расходы' };
 }
 
 /** Отопление против нормы Jobcenter: площадь × норма по виду отопления / 12. Null, если данных нет. */
@@ -174,7 +215,8 @@ export function scamSignals(listing) {
   if (word) signals.push(`в тексте «${word}»`);
   if (listing.kalt != null && listing.size) {
     const perSqm = listing.kalt / listing.size;
-    if (perSqm < SCAM_MIN_PRICE_PER_SQM) signals.push(`очень дёшево: ${perSqm.toFixed(2).replace('.', ',')} €/м²`);
+    if (perSqm < SCAM_MIN_PRICE_PER_SQM)
+      signals.push(`очень дёшево: ${perSqm.toFixed(2).replace('.', ',')} €/м²`);
   }
   return signals;
 }

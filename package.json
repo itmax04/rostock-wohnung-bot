@@ -7,6 +7,7 @@
     "check": "node scripts/check.js",
     "deploy": "npx --yes wrangler@4 deploy",
     "tail": "npx --yes wrangler@4 tail rostock-wohnung-bot",
-    "districts": "python3 scripts/build_districts.py data/rostock-bezirke.geojson src/districts.js"
+    "districts": "python3 scripts/build_districts.py data/rostock-bezirke.geojson src/districts.js",
+    "test": "node --test"
   }
 }

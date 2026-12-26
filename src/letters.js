@@ -50,14 +50,16 @@ function where(m) {
  */
 export function buildLetter(m, profile) {
   const p = profile || { name: '[Ihr Name]', age: null, phone: null, extra: null };
-  const askNk = m.nk == null && m.warm == null;
+  const askNk = m.nk == null || m.nkIncludesHeating;
 
   const de = [
     'Guten Tag,',
     '',
     `ich interessiere mich sehr für Ihre ${flatDescription(m)} ${where(m)} und würde sie mir gerne persönlich anschauen. ` +
-      'Wäre eine Besichtigung möglich? Ich würde mich über einen Terminvorschlag freuen.',
-    askNk ? '\nKönnten Sie mir außerdem kurz mitteilen, wie hoch die Nebenkosten und die Heizkosten sind?' : null,
+      'Nach Absprache könnte ich auch heute zur Besichtigung kommen. Wann würde es Ihnen passen?',
+    askNk
+      ? '\nKönnten Sie mir außerdem kurz mitteilen, wie hoch die Nebenkosten und die Heizkosten sind?'
+      : null,
     p.extra ? `\n${p.extra.replace(/\.+$/, '')}.` : null,
     '',
     'Vielen Dank im Voraus!',
@@ -72,7 +74,7 @@ export function buildLetter(m, profile) {
   const ru = [
     'Добрый день,',
     `меня очень заинтересовала ваша ${flatDescriptionRu(m)}, и я хотел бы посмотреть её лично. ` +
-      'Возможен ли просмотр? Буду рад, если вы предложите время.',
+      'По договорённости могу приехать и сегодня. Когда вам удобно?',
     askNk ? 'Не могли бы вы также сообщить, сколько составляют Nebenkosten и отопление?' : null,
     'Заранее спасибо!',
     `С уважением, ${p.name}`,

@@ -1,7 +1,16 @@
+import { phone, templates, week, explain } from './assist.js';
 // Команды и кнопки Telegram (webhook).
 
 import { SOURCES } from './sources.js';
-import { STATUSES, loadMatches, saveMatches, loadAllMatches, sourceKeyOf, applyStatus, listingKeyboard } from './store.js';
+import {
+  STATUSES,
+  loadMatches,
+  saveMatches,
+  loadAllMatches,
+  sourceKeyOf,
+  applyStatus,
+  listingKeyboard,
+} from './store.js';
 import { loadProfile, saveProfile, parseProfile, buildLetter } from './letters.js';
 import { call, sendText, answerCallback, editButtons, escapeHtml } from './telegram.js';
 
@@ -11,6 +20,9 @@ const NO_REPLY_DAYS = 3;
 const MESSAGE_LIMIT = 3800; // у Telegram лимит 4096 символов
 
 const COMMANDS = [
+  { command: 'call', description: 'Звонок арендодателю на немецком A2' },
+  { command: 'texts', description: 'Шаблоны, документы и проверка заявки' },
+  { command: 'week', description: 'Скорость и результаты за неделю' },
   { command: 'all', description: 'Все актуальные подходящие квартиры' },
   { command: 'stats', description: 'Статистика: отклики, ответы, просмотры' },
   { command: 'profile', description: 'Подпись для писем: имя, возраст, телефон' },
@@ -18,6 +30,9 @@ const COMMANDS = [
 ];
 
 const ALIASES = {
+  call: ['/call'],
+  texts: ['/texts'],
+  week: ['/week'],
   all: ['/all', 'все', '/все', 'всё', 'список'],
   stats: ['/stats', 'стат', '/стат', 'статистика'],
   profile: ['/profile', 'профиль', '/профиль'],
@@ -25,7 +40,10 @@ const ALIASES = {
 };
 
 function commandOf(text) {
-  const t = (text || '').trim().toLowerCase().split(/[\s@;]/)[0];
+  const t = (text || '')
+    .trim()
+    .toLowerCase()
+    .split(/[\s@;]/)[0];
   return Object.keys(ALIASES).find((cmd) => ALIASES[cmd].includes(t)) || null;
 }
 
@@ -43,6 +61,7 @@ async function loadStates(env) {
 
 /** Объявление ещё на сайте? Если источник давно не отвечал, считаем, что да (не знаем). */
 function isActive(match, states) {
+  if (match.invalidSig) return false;
   const state = states[match.sourceKey] || {};
   const sourceFresh = state.lastOkAt && Date.now() - state.lastOkAt < 2 * HOUR;
   return !sourceFresh || Boolean(state.active?.[match.id]);
@@ -56,7 +75,13 @@ function factsOf(m) {
   return [
     m.rooms != null ? `${String(m.rooms).replace('.', ',')} Zi` : null,
     m.size != null ? `${String(m.size).replace('.', ',')} m²` : null,
-    m.kalt != null ? `${m.kalt} € kalt` : m.warm != null ? `${m.warm} € gesamt` : null,
+    m.kalt != null
+      ? `${m.kalt} € kalt`
+      : m.warm != null
+        ? `${m.warm} € gesamt`
+        : m.unknownPrice
+          ? m.unknownPrice + ' € (?)'
+          : m.title,
   ]
     .filter(Boolean)
     .join(' · ');
@@ -96,7 +121,7 @@ async function commandAll(env) {
     return;
   }
   const footer = [];
-  if (gone) footer.push(`${gone} уже сняты с публикации или не проходят порог`);
+  if (gone) footer.push(`${gone} больше не видны в выдаче`);
   if (rejected) footer.push(`${rejected} отмечены ❌`);
   const header =
     `🏠 <b>Актуальные квартиры: ${visible.length}</b>\n` +
@@ -117,13 +142,16 @@ export async function activitySummary(env, since) {
   const found = all.filter((m) => inPeriod(m.foundAt));
   const byScore = [2, 1, 0].map((s) => found.filter((m) => m.score === s).length);
   const waiting = all
-    .filter((m) => m.status === 'contacted' && m.events?.contacted && now - m.events.contacted > NO_REPLY_DAYS * DAY)
+    .filter(
+      (m) => m.status === 'contacted' && m.events?.contacted && now - m.events.contacted > NO_REPLY_DAYS * DAY,
+    )
     .sort((a, b) => a.events.contacted - b.events.contacted);
   const contactedTotal = total('contacted');
   const repliedTotal = total('replied');
 
   const lines = [
-    `🔎 Найдено новых: <b>${found.length}</b>` + (found.length ? ` (⭐⭐ ${byScore[0]} · ⭐ ${byScore[1]} · ▫️ ${byScore[2]})` : ''),
+    `🔎 Найдено новых: <b>${found.length}</b>` +
+      (found.length ? ` (⭐⭐ ${byScore[0]} · ⭐ ${byScore[1]} · ▫️ ${byScore[2]})` : ''),
     `👀 Просмотрено вами: <b>${count('seen')}</b>`,
     `✉️ Отправлено откликов: <b>${count('contacted')}</b> (всего: ${contactedTotal})`,
     `💬 Ответили: <b>${count('replied')}</b> (всего: ${repliedTotal}` +
@@ -136,7 +164,9 @@ export async function activitySummary(env, since) {
   ];
   for (const m of waiting.slice(0, 5)) {
     const days = Math.floor((now - m.events.contacted) / DAY);
-    lines.push(`    • <a href="${escapeHtml(m.url)}">${escapeHtml(factsOf(m))} — ${escapeHtml(m.district || '')}</a>, ${days} дн.`);
+    lines.push(
+      `    • <a href="${escapeHtml(m.url)}">${escapeHtml(factsOf(m))} — ${escapeHtml(m.district || '')}</a>, ${days} дн.`,
+    );
   }
   if (waiting.length > 5) lines.push(`    … и ещё ${waiting.length - 5}`);
   return lines.join('\n');
@@ -144,7 +174,12 @@ export async function activitySummary(env, since) {
 
 async function commandStats(env) {
   const states = await loadStates(env);
-  const lines = ['📊 <b>Статистика за последние 24 часа</b>', await activitySummary(env, Date.now() - DAY), '', '<b>Источники</b>'];
+  const lines = [
+    '📊 <b>Статистика за последние 24 часа</b>',
+    await activitySummary(env, Date.now() - DAY),
+    '',
+    '<b>Источники</b>',
+  ];
   for (const [key, source] of Object.entries(SOURCES)) {
     const s = states[key] || {};
     const ok = s.lastOkAt && Date.now() - s.lastOkAt < 2 * HOUR;
@@ -153,7 +188,20 @@ async function commandStats(env) {
         (s.lastError ? `\n    ошибка: ${escapeHtml(s.lastError)}` : ''),
     );
   }
-  await sendText(env, lines.join('\n'));
+  const skips = {};
+  for (const state of Object.values(states)) {
+    for (const [why, n] of Object.entries(state.stats?.skips || {})) skips[why] = (skips[why] || 0) + n;
+  }
+  if (Object.keys(skips).length)
+    lines.push(
+      'Отсев с последнего отчёта, включая повторы: ' +
+        escapeHtml(
+          Object.entries(skips)
+            .map(([why, n]) => why + ' ' + n)
+            .join(', '),
+        ),
+    );
+  await sendChunks(env, '', lines);
 }
 
 async function commandProfile(env, text) {
@@ -175,26 +223,34 @@ async function commandProfile(env, text) {
   }
   const profile = parseProfile(text);
   if (!profile) {
-    await sendText(env, '⚠️ Не понял. Формат: <code>/profile Имя Фамилия; возраст; телефон</code> (возраст и телефон — по желанию)');
+    await sendText(
+      env,
+      '⚠️ Не понял. Формат: <code>/profile Имя Фамилия; возраст; телефон</code> (возраст и телефон — по желанию)',
+    );
     return;
   }
   await saveProfile(env, profile);
-  await sendText(env, `✅ Подпись сохранена: ${escapeHtml(profile.name)}${profile.phone ? `, ${escapeHtml(profile.phone)}` : ''}. Теперь письма будут подписаны.`);
+  await sendText(
+    env,
+    `✅ Подпись сохранена: ${escapeHtml(profile.name)}${profile.phone ? `, ${escapeHtml(profile.phone)}` : ''}. Теперь письма будут подписаны.`,
+  );
 }
 
 async function commandHelp(env) {
   await sendText(
     env,
     '🤖 <b>Rostock Wohnung Bot</b>\n' +
-      `Каждые 10 минут, круглосуточно, проверяю ${Object.values(SOURCES).map((x) => x.name).join(', ')} ` +
-      'и присылаю новые квартиры в Ростоке в пределах лимита Jobcenter (Bruttokalt ≤ 481,80 €).\n\n' +
+      `Круглосуточно проверяю ${Object.values(SOURCES)
+        .map((x) => x.name)
+        .join(', ')} ` +
+      'и показываю также варианты, где нужно уточнить расходы.\n\n' +
       '<b>Команды</b>\n' +
       '/all — все актуальные квартиры («все»)\n' +
       '/stats — статистика за сутки и работа источников («стат»)\n' +
       '/profile — подпись для писем: имя, возраст, телефон\n' +
-      '/help — эта подсказка\n\n' +
+      '/week — результаты по источникам\n/call — звонок A2\n/texts — документы и шаблоны\n/help — эта подсказка\n\n' +
       '<b>Кнопки под квартирой</b>\n' +
-      '✍️ Письмо — готовое письмо на немецком: нажмите на текст, чтобы скопировать, затем «🔗 Открыть» и вставьте в форму\n' +
+      '⚡ Скопировать отклик — вставьте его на сайте, проверьте и отправьте сами.\n✍️ Письмо — готовое письмо на немецком: нажмите на текст, чтобы скопировать, затем «🔗 Открыть» и вставьте в форму\n' +
       '✉️ Написал → 💬 Ответил → 📅 Просмотр, ❌ Не подходит — отмечайте прогресс. Повторное нажатие отменяет отметку.\n\n' +
       'Каждый вечер в 21:00 — итоги дня и напоминание, кто не ответил больше 3 дней.',
   );
@@ -232,17 +288,29 @@ async function handleCallback(env, query) {
   const status = prefix === 'st' ? rest.shift() : null;
   const listingId = rest.join(':');
   const sourceKey = sourceKeyOf(listingId);
-  if (!['st', 'lt'].includes(prefix) || (prefix === 'st' && !STATUSES[status]) || !sourceKey) {
+  if (
+    !['st', 'lt', 'a2', 'ai'].includes(prefix) ||
+    (prefix === 'st' && !Object.hasOwn(STATUSES, status)) ||
+    !sourceKey
+  ) {
     await answerCallback(env, query.id, 'Неизвестная кнопка');
     return;
   }
   const matches = await loadMatches(env, sourceKey);
   const match = matches[listingId];
-  if (!match) {
+  if (!match || match.invalidSig) {
     await answerCallback(env, query.id, 'Эта квартира уже удалена из памяти бота');
     return;
   }
 
+  if (prefix === 'ai') {
+    await answerCallback(env, query.id, 'Анализирую…').catch(() => {});
+    return explain(env, match);
+  }
+  if (prefix === 'a2') {
+    await answerCallback(env, query.id, 'Звонок A2').catch(() => {});
+    return sendText(env, escapeHtml(match.address || match.title) + '\n' + phone);
+  }
   if (prefix === 'lt') {
     await answerCallback(env, query.id, 'Готовлю письмо…').catch(() => {});
     await sendLetter(env, match, sourceKey, matches);
@@ -250,11 +318,19 @@ async function handleCallback(env, query) {
   }
 
   const newStatus = applyStatus(match, status, Date.now());
+  if (status === 'contacted') match.markedAt = newStatus === status ? Date.now() : null;
   await saveMatches(env, sourceKey, matches);
   await answerCallback(env, query.id, `Статус: ${STATUSES[newStatus].label}`).catch(() => {});
 
   // Обновляем кнопки под сообщением о квартире (даже если нажали «Отправил» под письмом).
-  const keyboard = listingKeyboard(listingId, match.url, newStatus);
+  const keyboard = listingKeyboard(
+    listingId,
+    match.url,
+    newStatus,
+    await loadProfile(env),
+    match,
+    Boolean(env.AI),
+  );
   const chatId = query.message?.chat?.id;
   const pressedOnListing = query.message && (!match.msgId || query.message.message_id === match.msgId);
   if (pressedOnListing) await editButtons(env, chatId, query.message.message_id, keyboard).catch(() => {});
@@ -272,6 +348,9 @@ export async function handleUpdate(env, update) {
 
   const text = update.message?.text || '';
   const cmd = commandOf(text);
+  if (cmd === 'call') return sendText(env, phone);
+  if (cmd === 'texts') return sendText(env, templates);
+  if (cmd === 'week') return week(env);
   if (cmd === 'all') return commandAll(env);
   if (cmd === 'stats') return commandStats(env);
   if (cmd === 'profile') return commandProfile(env, text);
@@ -288,7 +367,7 @@ export async function setupTelegram(env, origin) {
       url: `${origin}/telegram`,
       secret_token: env.WEBHOOK_SECRET,
       allowed_updates: ['message', 'callback_query'],
-      drop_pending_updates: true,
+      drop_pending_updates: false,
     },
     { withChat: false },
   );

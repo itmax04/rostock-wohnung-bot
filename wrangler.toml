@@ -1,11 +1,11 @@
 name = "rostock-wohnung-bot"
-main = "src/index.js"
+main = "src/worker.js"
 compatibility_date = "2026-09-01"
 
 # Источники разнесены по расписаниям, чтобы каждому хватало 10 мс CPU (см. CRON_TO_SOURCES в src/index.js).
 # Время — UTC. Все 5 бесплатных cron аккаунта заняты (3 здесь + 2 в iphone-alert-bot).
 [triggers]
-crons = ["*/10 * * * *", "3-59/10 * * * *", "6-59/10 * * * *"]
+crons = ["*/2 * * * *", "1-59/3 * * * *", "3-59/5 * * * *"]
 
 [[kv_namespaces]]
 binding = "STATE"
@@ -19,3 +19,15 @@ enabled = true
 #   TELEGRAM_CHAT_ID — ваш Chat Id
 #   RUN_KEY          — ключ для ручного запуска /run?key=...
 #   WEBHOOK_SECRET   — секрет, который Telegram присылает в заголовке webhook
+
+[[durable_objects.bindings]]
+name = "SEARCH_HUB"
+class_name = "SearchHub"
+
+[[migrations]]
+tag = "search-v1"
+new_sqlite_classes = ["SearchHub"]
+
+# Только для Workers Free, необязательно.
+# [ai]
+# binding = "AI"
