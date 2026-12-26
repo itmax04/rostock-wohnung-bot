@@ -7,13 +7,18 @@ const BROWSER_UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36';
 
 export class SourceError extends Error {}
+function requestSite(url, options) {
+  return fetch(url, { ...options, signal: AbortSignal.timeout(9000) });
+}
 
 // Kaltmiete сама по себе не может быть больше порога Bruttokalt — так порталы сразу отсекают лишнее.
 const MAX_KALT = Math.ceil(SEARCH.bruttokaltLimit);
 
 function parseNumber(text) {
   if (text == null) return null;
-  const m = String(text).replace(/\./g, '').match(/\d+(,\d+)?/);
+  const m = String(text)
+    .replace(/\./g, '')
+    .match(/\d+(,\d+)?/);
   return m ? parseFloat(m[0].replace(',', '.')) : null;
 }
 
@@ -24,10 +29,14 @@ const IS24_URL =
   '&geocodes=%2Fde%2Fmecklenburg-vorpommern%2Frostock' +
   `&price=-${MAX_KALT}.0&pricetype=rentpermonth&sorting=-firstactivation&pagenumber=1`;
 
-export async function fetchImmoscout() {
-  const r = await fetch(IS24_URL, {
+export async function fetchImmoscout(page = 1) {
+  const r = await requestSite(IS24_URL.replace('pagenumber=1', 'pagenumber=' + page), {
     method: 'POST',
-    headers: { 'User-Agent': 'ImmoScout_28.1_26.5.2_._', Accept: 'application/json', 'Content-Type': 'application/json' },
+    headers: {
+      'User-Agent': 'ImmoScout_28.1_26.5.2_._',
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+    },
     body: JSON.stringify({ supportedResultListType: [], userData: {} }),
   });
   if (!r.ok) throw new SourceError(`HTTP ${r.status}`);
@@ -62,11 +71,12 @@ export async function fetchImmoscout() {
  */
 export async function enrichImmoscout(listing) {
   const id = listing.id.replace('is24:', '');
-  const r = await fetch(`https://api.mobile.immobilienscout24.de/expose/${id}`, {
+  const r = await requestSite(`https://api.mobile.immobilienscout24.de/expose/${id}`, {
     headers: { 'User-Agent': 'ImmoScout_28.1_26.5.2_._', Accept: 'application/json' },
   });
-  if (!r.ok) return listing; // нет подробностей — отбираем по оценке
+  if (!r.ok) return { ...listing, retryDetails: true, blocked: [403, 429].includes(r.status) };
   const data = await r.json().catch(() => null);
+  if (!data?.sections?.length) return { ...listing, retryDetails: true };
   const fields = {};
   for (const section of data?.sections || []) {
     for (const a of section.attributes || []) {
@@ -78,6 +88,7 @@ export async function enrichImmoscout(listing) {
   return {
     ...listing,
     nk: parseNumber(fields['Nebenkosten']),
+    availableFrom: fields['Bezugsfrei ab'] || null,
     nkIncludesHeating,
     // «in Nebenkosten enthalten» и т.п. — суммы нет.
     heating: /\d/.test(heatingText) ? parseNumber(heatingText) : null,
@@ -85,7 +96,10 @@ export async function enrichImmoscout(listing) {
     deposit: fields['Kaution oder Genossenschaftsanteile'] || fields['Kaution'] || null,
     heatingType: fields['Wesentliche Energieträger'] || fields['Heizungsart'] || null,
     yearBuilt: fields['Baujahr'] || null,
-    description: [fields['Objektbeschreibung'], fields['Ausstattung'], fields['Sonstiges']].filter(Boolean).join(' ').slice(0, 2000),
+    description: [fields['Objektbeschreibung'], fields['Ausstattung'], fields['Sonstiges']]
+      .filter(Boolean)
+      .join(' ')
+      .slice(0, 2000),
   };
 }
 
@@ -93,7 +107,7 @@ export async function enrichImmoscout(listing) {
 
 const KA_URL =
   'https://www.kleinanzeigen.de/s-wohnung-mieten/rostock/anzeige:angebote/sortierung:neuste/' +
-  `preis::${MAX_KALT}/c203l137`;
+  `preis::${SEARCH.discoveryMax}/c203l137`;
 
 // Текст первого элемента внутри фрагмента HTML, который подходит под шаблон (например, «37 m² · 2 Zi.»).
 // Ищем только между тегами: так дешевле, чем очищать весь HTML (на бесплатном тарифе 10 мс CPU).
@@ -116,21 +130,47 @@ function splitArticles(html) {
   return articles;
 }
 
-export async function fetchKleinanzeigen() {
-  const request = () => fetch(KA_URL, { headers: { 'User-Agent': BROWSER_UA, 'Accept-Language': 'de-DE,de;q=0.9' } });
-  let r = await request();
-  // Kleinanzeigen иногда разово отвечает 403/429 — одна повторная попытка через 5 секунд.
-  if (r.status === 403 || r.status === 429) {
-    await new Promise((resolve) => setTimeout(resolve, 5000));
-    r = await request();
-  }
+// В выдаче частных объявлений цена без подписи может оказаться Warmmiete.
+export function listingCosts(price, text) {
+  const read = (label) =>
+    parseNumber(
+      text.match(
+        new RegExp('(?:^|\\s)(?:' + label + ')\\s*[:=\\-]?\\s*(\\d{1,4}(?:,\\d{1,2})?)\\s*(?:€|EUR)', 'i'),
+      )?.[1],
+    );
+  const warm =
+    read('Warmmiete|Gesamtmiete|warm') ?? parseNumber(text.match(/(\d{2,4}(?:,\d+)?)\s*€\s*warm\b/i)?.[1]);
+  const kalt = read('Kaltmiete|Grundmiete|Nettokaltmiete|kalt');
+  const nk = read('Nebenkosten|NK|Betriebskosten');
+  const heating = read('Heizkosten');
+  const amount = parseNumber(price);
+  const uncertain = kalt == null && warm == null;
+  return {
+    kalt,
+    warm,
+    nk,
+    heating,
+    unknownPrice: uncertain ? amount : null,
+    nkIncludesHeating:
+      nk != null &&
+      !/(?:zzgl\.?|ohne|exkl\.?)\s*(?:Heizung|Heizkosten)/i.test(text) &&
+      !(heating != null && warm != null && kalt != null && Math.abs(kalt + nk + heating - warm) < 0.01),
+  };
+}
+
+export async function fetchKleinanzeigen(page = 1) {
+  const url = page === 1 ? KA_URL : KA_URL.replace('/c203l137', '/seite:' + page + '/c203l137');
+  const r = await requestSite(url, {
+    headers: { 'User-Agent': BROWSER_UA, 'Accept-Language': 'de-DE,de;q=0.9' },
+  });
   if (!r.ok) throw new SourceError(`HTTP ${r.status}`);
   const html = await r.text();
 
   const articles = splitArticles(html);
   if (articles.length === 0) {
     // Страница пришла, но без объявлений: либо их правда нет, либо сменилась разметка.
-    if (!html.includes('srchrslt')) throw new SourceError('страница без списка результатов (возможно, блокировка)');
+    if (!html.includes('srchrslt'))
+      throw new SourceError('страница без списка результатов (возможно, блокировка)');
     return [];
   }
 
@@ -145,6 +185,8 @@ export async function fetchKleinanzeigen() {
         ld = JSON.parse(a.slice(from, a.indexOf('</script>', from)));
       } catch {}
     }
+    const title = ld.title || decodeEntities(a.match(/<h[23][^>]*>[\s\S]*?<a[^>]*>([^<]*)<\/a>/)?.[1] || '');
+    const description = ld.description || decodeEntities(a.match(/<\/h[23]>\s*<p[^>]*>([^<]*)/)?.[1] || '');
     const location = textMatching(a, '\\d{5}\\s');
     // Строка вида «37 m² · 2 Zi.» — начинается с числа (в отличие от заголовка).
     const sizeRooms = textMatching(a, '[\\d.,]+\\s*m²');
@@ -152,11 +194,10 @@ export async function fetchKleinanzeigen() {
     return {
       id: `ka:${adId}`,
       source: 'Kleinanzeigen',
-      title: ld.title || '',
-      description: ld.description || '',
-      kalt: parseNumber(price),
-      nk: parseNumber(((ld.description || '').match(/Nebenkosten[^0-9]{0,25}(\d{2,3}(?:,\d{2})?)\s*(?:€|EUR|Euro)/i) || [])[1]),
-      warm: null,
+      title,
+      description,
+      ...listingCosts(price, title + ' ' + description),
+      publishedLabel: textMatching(a, '(?:Heute|Gestern),') || null,
       size: parseNumber(sizeRooms.split('·')[0]),
       rooms: parseNumber((sizeRooms.split('·')[1] || '').replace('Zi.', '')),
       address: location,
@@ -170,13 +211,55 @@ export async function fetchKleinanzeigen() {
 
 // --- WIRO: внутренний запрос сайта wohnungssuche.wiro.de ---
 
+export function parseKaDetails(l, html) {
+  if (!html.includes('id="viewad-title"')) return { ...l, retryDetails: true };
+  const fields = {};
+  for (const m of html.matchAll(/<li class="addetailslist--detail">\s*([^<]+)<span[^>]*>\s*([^<]+)<\/span>/g)) {
+    fields[m[1].trim()] = decodeEntities(m[2].trim());
+  }
+  const raw = html.match(/<p id="viewad-description-text"[^>]*>([\s\S]*?)<\/p>/)?.[1];
+  const description = raw
+    ? decodeEntities(raw.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ')).slice(0, 3000)
+    : l.description;
+  const nk = parseNumber(fields.Nebenkosten) ?? l.nk;
+  const heating = parseNumber(fields.Heizkosten) ?? l.heating;
+  const warm = parseNumber(fields.Warmmiete) ?? l.warm;
+  const amount = parseNumber(html.match(/id="viewad-price"[^>]*>([^<]+)/)?.[1]) ?? l.unknownPrice;
+  // Вычитаем отопление только когда отдельные положительные суммы сходятся до цента.
+  const split = [nk, heating, warm, amount].every((v) => v > 0) && Math.abs(amount + nk + heating - warm) < 0.01;
+  const kalt = split ? amount : l.kalt;
+  return {
+    ...l,
+    description,
+    nk,
+    heating,
+    warm,
+    kalt,
+    unknownPrice: warm == null && kalt == null ? amount : null,
+    nkIncludesHeating: !split && (fields.Nebenkosten != null || l.nkIncludesHeating),
+    availableFrom: fields['Verfügbar ab'] || l.availableFrom,
+    deposit: fields['Kaution / Genoss.-Anteile'] || null,
+  };
+}
+
+export async function enrichKleinanzeigen(l) {
+  const url = new URL(l.url);
+  if (url.origin !== 'https://www.kleinanzeigen.de' || !url.pathname.startsWith('/s-anzeige/')) return l;
+  const r = await requestSite(url, { headers: { 'User-Agent': BROWSER_UA }, redirect: 'manual' });
+  if (r.status === 404 || r.status === 410) return { ...l, removed: true };
+  if (!r.ok) return { ...l, retryDetails: true, blocked: [403, 429].includes(r.status) };
+  return parseKaDetails(l, await r.text());
+}
+
 export async function fetchWiro() {
-  const page = await fetch('https://wohnungssuche.wiro.de/wohnungsangebote/', { headers: { 'User-Agent': BROWSER_UA } });
+  const page = await requestSite('https://wohnungssuche.wiro.de/wohnungsangebote/', {
+    headers: { 'User-Agent': BROWSER_UA },
+  });
   if (!page.ok) throw new SourceError(`HTTP ${page.status} (страница)`);
   const nonce = ((await page.text()).match(/"nonce":"([a-f0-9]+)"/) || [])[1];
   if (!nonce) throw new SourceError('не найден ключ nonce (сайт изменился?)');
 
-  const r = await fetch('https://wohnungssuche.wiro.de/wp-admin/admin-ajax.php', {
+  const r = await requestSite('https://wohnungssuche.wiro.de/wp-admin/admin-ajax.php', {
     method: 'POST',
     headers: { 'User-Agent': BROWSER_UA },
     body: new URLSearchParams({ action: 'res_filter_properties', nonce }),
@@ -191,7 +274,10 @@ export async function fetchWiro() {
     title: w.title || '',
     description: '',
     kalt: null,
-    warm: parseNumber(w.pauschalmiete || w.rent),
+    warm:
+      typeof (w.pauschalmiete || w.rent) === 'number'
+        ? w.pauschalmiete || w.rent
+        : localAmount(w.pauschalmiete || w.rent),
     size: w.area ? parseFloat(w.area) : null, // формат «46.19» с точкой
     rooms: w.rooms ? parseFloat(w.rooms) : null,
     address: [w.street, w.stadtteil].filter(Boolean).join(', '),
@@ -220,19 +306,25 @@ function tableFields(fragment) {
   const fields = {};
   for (const m of fragment.matchAll(/<th[^>]*>([\s\S]*?)<\/th>\s*<td[^>]*>([\s\S]*?)<\/td>/g)) {
     const key = m[1].replace(/<[^>]+>/g, '').trim();
-    fields[key] = decodeEntities(m[2].replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim();
+    fields[key] = decodeEntities(m[2].replace(/<[^>]+>/g, ''))
+      .replace(/\s+/g, ' ')
+      .trim();
   }
   return fields;
 }
 
 export async function fetchNeueRostocker() {
-  const r = await fetch(`${NR_BASE}/wohnungsangebote.html`, { headers: { 'User-Agent': BROWSER_UA } });
+  const r = await requestSite(`${NR_BASE}/wohnungsangebote.html`, { headers: { 'User-Agent': BROWSER_UA } });
   if (!r.ok) throw new SourceError(`HTTP ${r.status}`);
   const html = await r.text();
   if (!html.includes('tx_nrivmapi_apartmentlist')) throw new SourceError('нет списка квартир (сайт изменился?)');
 
   // Каждая квартира начинается с <h2><a href="...action%5D=show...object%5D=ID...">Район - Улица</a></h2>
-  const heads = [...html.matchAll(/<h2>\s*<a href="([^"]*action%5D=show[^"]*object%5D=(\d+)[^"]*)">([\s\S]*?)<\/a>\s*<\/h2>/g)];
+  const heads = [
+    ...html.matchAll(
+      /<h2>\s*<a href="([^"]*action%5D=show[^"]*object%5D=(\d+)[^"]*)">([\s\S]*?)<\/a>\s*<\/h2>/g,
+    ),
+  ];
   return heads.map((m, i) => {
     const end = i + 1 < heads.length ? heads[i + 1].index : html.indexOf('<!-- /row -->', m.index);
     const card = html.slice(m.index, end === -1 ? m.index + 6000 : end);
@@ -269,10 +361,11 @@ export async function fetchNeueRostocker() {
 const FIDES_BASE = 'https://www.fides-wohnen.de';
 // Только районы Ростока (без Lankow в Шверине): district[] 2 Dierkow, 3 Groß Klein, 4 Schmarl.
 const FIDES_URL = `${FIDES_BASE}/wohnungen/wohnungssuche?square=0&room=0&price=0&district%5B%5D=2&district%5B%5D=3&district%5B%5D=4`;
-const FIDES_NAV = /^\/wohnungen\/(wohnungssuche|wohnungsanfrage|wohnung-in-schwerin|wohnungen-in-rostock(\/wohnung-in-rostock-[a-z-]+)?)?$/;
+const FIDES_NAV =
+  /^\/wohnungen\/(wohnungssuche|wohnungsanfrage|wohnung-in-schwerin|wohnungen-in-rostock(\/wohnung-in-rostock-[a-z-]+)?)?$/;
 
 export async function fetchFides() {
-  const r = await fetch(FIDES_URL, { headers: { 'User-Agent': BROWSER_UA } });
+  const r = await requestSite(FIDES_URL, { headers: { 'User-Agent': BROWSER_UA } });
   if (!r.ok) throw new SourceError(`HTTP ${r.status}`);
   const html = await r.text();
   const countMatch = html.match(/Derzeit sind (\d+) freie Wohnung/);
@@ -287,7 +380,10 @@ export async function fetchFides() {
   );
   const listings = links.map((href) => {
     const at = results.indexOf(`href="${href}"`);
-    const around = results.slice(Math.max(0, at - 1500), at + 1500).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
+    const around = results
+      .slice(Math.max(0, at - 1500), at + 1500)
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ');
     return {
       id: `fides:${href}`,
       source: 'FIDES',
@@ -311,6 +407,7 @@ export async function fetchFides() {
   return [
     {
       id: `fides:count:${count}`,
+      bulletin: true,
       source: 'FIDES',
       allowNoPrice: true,
       title: `У FIDES ${count} ${count === 1 ? 'свободная квартира' : 'свободных квартир'} в Ростоке — посмотрите на сайте`,
@@ -328,9 +425,95 @@ export async function fetchFides() {
   ];
 }
 
+function localAmount(value) {
+  if (value == null || value === '') return null;
+  return /^\d+\.\d{1,2}$/.test(String(value)) ? Number(value) : parseNumber(value);
+}
+
+const UNION = 'https://union-rostock.de';
+export async function fetchUnion() {
+  const r = await requestSite(
+    UNION + '/wp-admin/admin-ajax.php?action=emk_immosearch_api&endpoint=list&search=true&object_type=wohnung',
+  );
+  if (!r.ok) throw new SourceError('HTTP ' + r.status);
+  const data = await r.json();
+  if (!Array.isArray(data.list)) throw new SourceError('Не найден список WG UNION');
+  return data.list
+    .map((item) => {
+      if (!/^\d+$/.test(String(item.id))) throw new SourceError('Новый формат ID WG UNION');
+      return {
+        id: 'union:' + item.id,
+        source: 'WG UNION',
+        title: item.headline || 'Wohnung',
+        description: '',
+        address: [item.adresse_strasse, item.region].filter(Boolean).join(', '),
+        kalt: localAmount(item.miete_kalt_euro),
+        rooms: localAmount(item.zimmer_anzahl),
+        size: localAmount(item.wohnflaeche_qm),
+        url: UNION + '/wohnglueck-finden/expose/?oid=' + item.id,
+      };
+    })
+    .filter((item) => !/\bKessin\b/i.test(item.address));
+}
+
+// Страницы, на которых сейчас нет примера карточки. Сигнал о наличии, без выдуманных цен.
+function bulletin(name, url, marker, empty, countPattern) {
+  return {
+    name,
+    async fetch() {
+      const r = await requestSite(url);
+      if (!r.ok) throw new SourceError('HTTP ' + r.status);
+      const html = await r.text();
+      if (!marker.test(html)) throw new SourceError('Не найдена страница квартир');
+      const count = countPattern ? html.match(countPattern)?.[1] : null;
+      if (countPattern && count == null) throw new SourceError('Не найден счётчик');
+      if (count === '0' || empty?.test(html)) return [];
+      const key = Object.keys(SOURCES).find((k) => SOURCES[k].name === name);
+      return [
+        {
+          id: key + ':notice:' + (count || 'new'),
+          source: name,
+          bulletin: true,
+          url,
+          title: count ? 'На сайте квартир: ' + count : 'Изменился список квартир, проверьте наличие',
+          address: 'Rostock',
+          description: '',
+          allowNoPrice: true,
+        },
+      ];
+    },
+  };
+}
+
 export const SOURCES = {
+  union: { name: 'WG UNION', fetch: fetchUnion },
+  sued: bulletin(
+    'WG Rostock-Süd',
+    'https://www.wg-sued.de/wohnung-finden.html',
+    /Wohnung(?:en)? gefunden/i,
+    null,
+    /class="count">\s*(\d+)\s*</,
+  ),
+  warnow: bulletin(
+    'WG WARNOW',
+    'https://wg-warnow.de/freie-wohnungen',
+    /Freie Wohnungen/i,
+    /keine offenen Wohnungsangebote/i,
+  ),
+  mowo: bulletin(
+    'MoWo',
+    'https://www.mowo.de/mietwohnung-in-rostock/',
+    /Unser Mietwohnungs-Angebote/i,
+    /keine aktuellen Wohnungsangebote/i,
+  ),
   immoscout: { name: 'ImmoScout24', fetch: fetchImmoscout, enrich: enrichImmoscout, alertOnZero: true },
-  kleinanzeigen: { name: 'Kleinanzeigen', fetch: fetchKleinanzeigen, alertOnZero: true },
+  kleinanzeigen: {
+    name: 'Kleinanzeigen',
+    fetch: fetchKleinanzeigen,
+    enrich: enrichKleinanzeigen,
+    maxDetails: 2,
+    alertOnZero: true,
+  },
   wiro: { name: 'WIRO', fetch: fetchWiro, alertOnZero: false },
   neuerostocker: { name: 'Neue Rostocker', fetch: fetchNeueRostocker, alertOnZero: false },
   fides: { name: 'FIDES', fetch: fetchFides, alertOnZero: false },

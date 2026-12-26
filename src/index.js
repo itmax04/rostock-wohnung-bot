@@ -1,31 +1,20 @@
-// Rostock Wohnung Bot: каждые 10 минут проверяет порталы и присылает новые подходящие квартиры в Telegram.
-//
-// Источники разбиты по cron-расписаниям (см. wrangler.toml), чтобы у каждого запуска хватало
-// лимита процессорного времени и сбой одного источника не мешал остальным.
-// KV: state:<источник> — здоровье и статистика; matches:<источник> — присланные квартиры и их статусы.
-// «Уже присылали» определяется по matches: если поменять фильтры, подходящие теперь объявления придут.
-
+import { week } from './assist.js';
+import { receiveMail } from './mail.js';
+import { scan } from './scanner.js';
 import { SOURCES } from './sources.js';
-import { districtOf, rejectReason, jobcenterCheck, heatingCheck, scamSignals, priority } from './filters.js';
+import { jobcenterCheck, heatingCheck, scamSignals, priority } from './filters.js';
 import { sendText, sendListing, escapeHtml } from './telegram.js';
-import { loadMatches, saveMatches, toMatch, listingKeyboard } from './store.js';
+import { loadMatches, saveMatches, listingKeyboard } from './store.js';
 import { handleUpdate, setupTelegram, activitySummary } from './commands.js';
 import { ZERO_RESULTS_ALERT_HOURS, DAILY_REPORT_HOUR } from './config.js';
 
 // Лёгкие сайты (WIRO, Neue Rostocker, FIDES) проверяются в одном запуске друг за другом.
-const CRON_TO_SOURCES = {
-  '*/10 * * * *': ['immoscout'],
-  '3-59/10 * * * *': ['kleinanzeigen'],
-  '6-59/10 * * * *': ['wiro', 'neuerostocker', 'fides'],
+export const CRON_TO_SOURCES = {
+  '*/2 * * * *': ['immoscout'],
+  '1-59/3 * * * *': ['kleinanzeigen'],
+  '3-59/5 * * * *': ['wiro', 'fides', 'neuerostocker', 'union', 'sued', 'warnow', 'mowo'],
 };
-// Neue Rostocker сейчас отвечает 403 на запросы с серверов Cloudflare. Пробуем раз в час (в :06),
-// а не каждые 10 минут: если блокировку снимут, бот сам начнёт присылать их квартиры.
 const HOURLY_SOURCES = new Set(['neuerostocker']);
-const MATCH_TTL_DAYS = 90;
-// Сколько новых объявлений за запуск можно дополнительно проверить по карточке (exposé).
-const MAX_ENRICH_PER_RUN = 6;
-const REJECTED_TTL = 24 * 3600 * 1000;
-const MAX_MESSAGES_PER_RUN = 5;
 const HOUR = 3600 * 1000;
 
 function emptyState() {
@@ -38,7 +27,7 @@ function emptyState() {
     zeroSince: null,
     zeroAlerted: false,
     active: {}, // подходящие объявления, которые источник показывает прямо сейчас
-    rejected: {}, // отклонённые после проверки карточки: id -> время (не проверяем повторно сутки)
+    rejected: {}, // причины отказа по деталям, с подписью объявления и сроком действия
     stats: { runs: 0, errors: 0, sent: 0, since: Date.now() },
   };
 }
@@ -71,7 +60,9 @@ function berlinTime(ts) {
     : '—';
 }
 
-function formatListing(listing, district) {
+export function formatListing(listing, district) {
+  if (listing.bulletin) return '🔔 <b>' + escapeHtml(listing.source) + '</b>\n' + escapeHtml(listing.title);
+
   const jc = jobcenterCheck(listing);
   const scam = scamSignals(listing);
   const facts = [
@@ -81,44 +72,66 @@ function formatListing(listing, district) {
   ].filter(Boolean);
 
   const lines = [
-    priority(listing, district).label,
+    escapeHtml(priority(listing, district).label).replace('&lt;b&gt;', '<b>').replace('&lt;/b&gt;', '</b>'),
+    '🔎 ' +
+      escapeHtml(listing.source) +
+      (listing.publishedLabel ? ' · ' + escapeHtml(listing.publishedLabel) : ''),
     `${jc.icon} <b>${escapeHtml(facts.join(' · ') || listing.title)}</b>`,
-    escapeHtml(listing.title),
+    escapeHtml(listing.title.slice(0, 150)),
+    listing.rooms >= 3 ? '🔕 Вне приоритета по комнатам' : '',
     `📍 ${escapeHtml(listing.address || 'адрес не указан')}`,
     `💶 ${escapeHtml(jc.text)}`,
   ];
   const heat = heatingCheck(listing);
   if (heat) lines.push(`${heat.icon} ${escapeHtml(heat.text)}`);
-  if (listing.warm != null && listing.kalt != null) lines.push(`🧾 всего в месяц (Gesamtmiete): ${listing.warm} €`);
-  const building = [listing.yearBuilt ? `Baujahr ${listing.yearBuilt}` : null, listing.heatingType].filter(Boolean);
+  if (listing.warm != null && listing.kalt != null)
+    lines.push(`🧾 всего в месяц (Gesamtmiete): ${listing.warm} €`);
+  const building = [listing.yearBuilt ? `Baujahr ${listing.yearBuilt}` : null, listing.heatingType].filter(
+    Boolean,
+  );
   if (building.length) lines.push(`🏗 ${escapeHtml(building.join(' · '))}`);
-  if (listing.deposit) lines.push(`🔑 Kaution/Anteile: ${escapeHtml(listing.deposit)} (Jobcenter может дать заём)`);
+  if (listing.deposit) lines.push(`🔑 Kaution/Anteile: ${escapeHtml(listing.deposit)} (уточните условия)`);
   if (listing.availableFrom) lines.push(`📅 свободна с ${escapeHtml(listing.availableFrom)}`);
+  if (listing.retryDetails) lines.push('⏳ Детали пока недоступны. Проверьте условия на сайте.');
   if (listing.extra) lines.push(`ℹ️ ${escapeHtml(listing.extra)}`);
   for (const s of scam) lines.push(`⚠️ <b>Осторожно:</b> ${escapeHtml(s)}`);
   lines.push(`🔗 <a href="${escapeHtml(listing.url)}">Открыть на ${escapeHtml(listing.source)}</a>`);
-  return lines.join('\n');
+  return lines.filter(Boolean).join('\n');
 }
 
-async function runSource(env, key) {
+export async function runSource(env, key, page = 1) {
   const source = SOURCES[key];
   const state = await loadState(env, key);
   const now = Date.now();
+  const correct = async () => {
+    if (!Object.values(state.pending || {}).some((item) => item.correction)) return false;
+    await scan(env, key, source, state, [], now, formatListing, true);
+    return true;
+  };
+  if (now < state.nextTry) {
+    if (await correct()) await saveState(env, key, state);
+    return { key, paused: true };
+  }
   state.stats.runs += 1;
 
   let listings;
   try {
-    listings = await source.fetch();
+    listings = await source.fetch(page);
   } catch (e) {
+    await correct();
     state.failCount += 1;
     state.stats.errors += 1;
-    state.lastError = String(e.message || e);
+    state.nextTry =
+      now + (/403|429/.test(e.message) ? HOUR : Math.min(HOUR, 120000 * 2 ** Math.min(state.failCount - 1, 5)));
+    state.lastError = /^HTTP \d+/.test(String(e.message))
+      ? String(e.message).slice(0, 80)
+      : 'Источник недоступен или изменил формат';
     // Одна ошибка бывает случайно, сообщаем со второй подряд.
     if (state.failCount >= 2 && !state.errorAlerted) {
       await sendText(
         env,
         `⚠️ <b>${source.name}: сбой проверки</b>\n${escapeHtml(state.lastError)}\n` +
-          'Остальные источники работают. Бот продолжает пробовать каждые 10 минут.',
+          'Остальные источники работают. Бот продолжает пробовать по расписанию.',
       ).catch(() => {});
       state.errorAlerted = true;
     }
@@ -129,13 +142,14 @@ async function runSource(env, key) {
   if (state.errorAlerted) {
     await sendText(env, `✅ <b>${source.name} снова работает.</b>`).catch(() => {});
   }
+  state.nextTry = 0;
   state.failCount = 0;
   state.errorAlerted = false;
   state.lastError = null;
   state.lastOkAt = now;
 
   // Подозрительная тишина: источник отвечает, но долго без единого объявления.
-  if (listings.length === 0 && source.alertOnZero) {
+  if (!listings.length && source.alertOnZero && page === 1) {
     state.zeroSince = state.zeroSince || now;
     if (!state.zeroAlerted && now - state.zeroSince > ZERO_RESULTS_ALERT_HOURS * HOUR) {
       await sendText(
@@ -146,89 +160,15 @@ async function runSource(env, key) {
       state.zeroAlerted = true;
     }
   } else if (listings.length > 0) {
-    if (state.zeroAlerted) await sendText(env, `✅ <b>${source.name}: объявления снова приходят.</b>`).catch(() => {});
+    if (state.zeroAlerted)
+      await sendText(env, `✅ <b>${source.name}: объявления снова приходят.</b>`).catch(() => {});
     state.zeroSince = null;
     state.zeroAlerted = false;
   }
 
-  // Подходящие объявления; новые — те, которых ещё нет в matches (то есть ещё не присылали).
-  const matches = await loadMatches(env, key);
-  let matchesChanged = false;
-  state.active = {};
-  state.rejected = Object.fromEntries(Object.entries(state.rejected || {}).filter(([, ts]) => now - ts < REJECTED_TTL));
-  const fresh = [];
-  let enriched = 0;
-  for (let listing of listings) {
-    if (state.rejected[listing.id]) continue;
-    // Для уже присланных берём сохранённые Nebenkosten из карточки, чтобы не проверять по оценке.
-    const known = matches[listing.id];
-    if (known?.nk != null) {
-      listing = { ...listing, nk: known.nk, nkIncludesHeating: known.nkIncludesHeating, warm: known.warm ?? listing.warm };
-    }
-    // Для источников с карточкой (ImmoScout24) до загрузки NK проверяем только Kaltmiete.
-    if (rejectReason(listing, { lenient: Boolean(source.enrich) && !matches[listing.id] })) continue;
-    if (matches[listing.id]) {
-      state.active[listing.id] = now;
-      continue;
-    }
-    // Новое объявление: уточняем Nebenkosten и отопление по карточке, затем проверяем порог ещё раз.
-    if (source.enrich) {
-      if (enriched >= MAX_ENRICH_PER_RUN) continue; // проверим в следующий запуск
-      enriched += 1;
-      try {
-        listing = await source.enrich(listing);
-      } catch (e) {
-        console.error('enrich failed', listing.id, e);
-      }
-      if (rejectReason(listing)) {
-        state.rejected[listing.id] = now;
-        continue;
-      }
-    }
-    state.active[listing.id] = now;
-    fresh.push({ listing, district: districtOf(listing) });
-  }
-
-  if (!state.initialized) {
-    state.initialized = true;
-    await sendText(
-      env,
-      `🤖 <b>${source.name} подключён к облачному боту.</b>\n` +
-        `Сейчас подходящих объявлений: ${fresh.length}${fresh.length ? ' — присылаю ниже.' : '.'}`,
-    ).catch(() => {});
-  }
-
-  // Сначала приоритетные: 2 комнаты в основном районе.
-  fresh.sort((a, b) => priority(b.listing, b.district).score - priority(a.listing, a.district).score);
-
-  // Не больше 5 сообщений за запуск; остальные придут через 10 минут.
-  let sent = 0;
-  for (const { listing, district } of fresh.slice(0, MAX_MESSAGES_PER_RUN)) {
-    try {
-      const res = await sendListing(env, formatListing(listing, district), listing.image, listingKeyboard(listing.id, listing.url));
-      matches[listing.id] = toMatch(listing, district, priority(listing, district), jobcenterCheck(listing), now);
-      matches[listing.id].msgId = res?.result?.message_id ?? null;
-      matchesChanged = true;
-      sent += 1;
-    } catch (e) {
-      // Не удалось отправить — попробуем в следующий раз.
-      console.error('send failed', listing.id, e);
-    }
-  }
-  state.stats.sent += sent;
-
-  // Чистим память от очень старых квартир.
-  const cutoff = now - MATCH_TTL_DAYS * 24 * HOUR;
-  for (const [id, m] of Object.entries(matches)) {
-    if (m.foundAt < cutoff) {
-      delete matches[id];
-      matchesChanged = true;
-    }
-  }
-
-  if (matchesChanged) await saveMatches(env, key, matches);
+  const result = await scan(env, key, source, state, listings, now, formatListing);
   await saveState(env, key, state);
-  return { key, total: listings.length, fresh: fresh.length, sent };
+  return result;
 }
 
 /**
@@ -237,7 +177,10 @@ async function runSource(env, key) {
  */
 async function resendActive(env) {
   let sent = 0;
-  await sendText(env, '🔄 <b>Обновил кнопки.</b> Присылаю актуальные квартиры заново — теперь с кнопкой «✍️ Письмо».');
+  await sendText(
+    env,
+    '🔄 <b>Обновил кнопки.</b> Присылаю актуальные квартиры заново — теперь с кнопкой «✍️ Письмо».',
+  );
   for (const key of Object.keys(SOURCES)) {
     const state = await loadState(env, key);
     const matches = await loadMatches(env, key);
@@ -246,7 +189,12 @@ async function resendActive(env) {
       .sort((a, b) => b.score - a.score);
     for (const m of list) {
       const listing = { ...m, title: m.title, description: '', image: null };
-      const res = await sendListing(env, formatListing(listing, m.district), null, listingKeyboard(m.id, m.url, m.status));
+      const res = await sendListing(
+        env,
+        formatListing(listing, m.district),
+        null,
+        listingKeyboard(m.id, m.url, m.status, null, m),
+      );
       m.msgId = res?.result?.message_id ?? m.msgId;
       sent += 1;
     }
@@ -256,7 +204,12 @@ async function resendActive(env) {
 }
 
 async function dailyReport(env) {
-  const lines = ['📊 <b>Итоги дня</b>', await activitySummary(env, Date.now() - 24 * HOUR), '', '<b>Работа бота</b>'];
+  const lines = [
+    '📊 <b>Итоги дня</b>',
+    await activitySummary(env, Date.now() - 24 * HOUR),
+    '',
+    '<b>Работа бота</b>',
+  ];
   let allOk = true;
   for (const key of Object.keys(SOURCES)) {
     const state = await loadState(env, key);
@@ -287,18 +240,26 @@ export default {
     const keys = CRON_TO_SOURCES[event.cron] || [];
     const minute = new Date(event.scheduledTime).getUTCMinutes();
     for (const key of keys) {
-      if (HOURLY_SOURCES.has(key) && minute >= 10) continue;
+      if (HOURLY_SOURCES.has(key) && minute !== 3) continue;
+      const slot = { union: 3, sued: 8, warnow: 13, mowo: 18 }[key];
+      if (slot && minute % 20 !== slot) continue;
       try {
         await runSource(env, key);
+        if ((key === 'immoscout' && minute === 12) || (key === 'kleinanzeigen' && minute === 25)) {
+          await runSource(env, key, 2);
+        }
       } catch (e) {
         console.error('source run failed', key, e);
       }
     }
 
-    // Отчёт отправляет запуск ImmoScout24 в первые 10 минут нужного часа.
+    // Отчёт отправляет запуск ImmoScout24 в начале нужного часа.
     if (keys.includes('immoscout')) {
       const { hour, minute } = berlinHourMinute(new Date(event.scheduledTime));
-      if (hour === DAILY_REPORT_HOUR && minute < 10) await dailyReport(env);
+      if (hour === DAILY_REPORT_HOUR && minute === 0) {
+        await dailyReport(env);
+        if (new Date(event.scheduledTime).getUTCDay() === 0) await week(env);
+      }
     }
   },
 
@@ -308,6 +269,7 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
+    if (url.pathname === '/mail' && request.method === 'POST') return receiveMail(request, env);
     if (url.pathname === '/telegram' && request.method === 'POST') {
       if (!env.WEBHOOK_SECRET || request.headers.get('X-Telegram-Bot-Api-Secret-Token') !== env.WEBHOOK_SECRET) {
         return new Response('forbidden', { status: 403 });
@@ -337,7 +299,8 @@ export default {
     const keys = which ? [which] : Object.keys(SOURCES);
     const results = [];
     for (const key of keys) {
-      if (!SOURCES[key]) return Response.json({ error: `unknown source ${key}` }, { status: 400 });
+      if (!Object.hasOwn(SOURCES, key))
+        return Response.json({ error: `unknown source ${key}` }, { status: 400 });
       results.push(await runSource(env, key));
     }
     return Response.json(results);

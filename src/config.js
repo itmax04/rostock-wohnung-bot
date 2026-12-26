@@ -2,22 +2,19 @@
 
 // Главный критерий — официальный порог Hanse-Jobcenter Rostock для 1 человека
 // (таблица города от 01.01.2024): Kaltmiete + Nebenkosten без отопления (Bruttokalt) ≤ 481,80 €.
-// Отопление Jobcenter платит отдельно: для 45 м² с Fernwärme норма ≈ 79 € в месяц.
+// Ориентир расходов на отопление, без гарантии одобрения. для 45 м² с Fernwärme норма ≈ 79 € в месяц.
 export const SEARCH = {
   bruttokaltLimit: 481.8,
-  heatingAllowance: 79, // ≈ 45 м² × 21,00 €/м² в год (Fernwärme) / 12
-  // Если сайт показывает только сумму с отоплением (WIRO): 481,80 + 79.
-  maxWarm: 560.8,
-  // Когда Nebenkosten не указаны: отбираем с оптимистичной оценкой, чтобы не потерять квартиру
-  // с низкими NK, а в сообщении показываем обычную оценку и 🟡.
-  optimisticNkPerSqm: 1.8,
-  // Когда не указаны ни NK, ни площадь.
-  fallbackMaxKalt: 400,
+  // Широкая выдача, когда тип цены не указан. Это не гарантия оплаты.
+  discoveryMax: 650,
+  moveBefore: '2027-03-01',
+  requireNoWbs: true,
+  defaultArea: 45,
+  allowUnknownPrice: true,
 };
 
 export const JOBCENTER = {
   bruttokaltLimit: SEARCH.bruttokaltLimit,
-  nebenkostenPerSqm: 2.3, // обычная оценка Nebenkosten для сообщения
   // Норма отопления, € за м² в год (Bundesheizspiegel 2023, центральная горячая вода).
   heatingPerSqmYear: { Fernwärme: 21.0, Erdgas: 30.4, Gas: 30.4, Heizöl: 28.8, Öl: 28.8 },
   defaultHeatingPerSqmYear: 21.0,
@@ -38,7 +35,18 @@ export const PRIORITY_ROOMS = 2;
 
 // Почтовые индексы города Росток. Kleinanzeigen добавляет объявления из пригородов (Bützow и т.п.);
 // ищем в городе Росток, где действуют нормативы Hanse-Jobcenter Rostock.
-export const ROSTOCK_ZIPS = ['18055', '18057', '18059', '18069', '18106', '18107', '18109', '18119', '18146', '18147'];
+export const ROSTOCK_ZIPS = [
+  '18055',
+  '18057',
+  '18059',
+  '18069',
+  '18106',
+  '18107',
+  '18109',
+  '18119',
+  '18146',
+  '18147',
+];
 
 // Не квартиры в аренду: жильё для монтажников, обмен квартир, комнаты в WG и т.п.
 export const BLACKLIST = [
@@ -51,10 +59,15 @@ export const BLACKLIST = [
   'Zimmer in WG',
   'Wohngemeinschaft',
   'Mitbewohner',
-  'Senioren',
+  'nur für Senioren',
+  'Seniorenwohnung',
   'Ferienwohnung',
   'Zwischenmiete',
-  'vollmöbliert',
+  'Kurzzeitmiete',
+  'Möbliertes Zimmer',
+  'Zum Tausch steht',
+  'Anfragenstop',
+  'Anfragestopp',
   'Studentenwohnheim',
   'nur für Studenten',
   'nur für Studierende',

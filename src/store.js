@@ -14,7 +14,10 @@ const FUNNEL = ['contacted', 'replied', 'viewing'];
 
 export function sourceKeyOf(listingId) {
   const prefix = listingId.split(':')[0];
-  return { is24: 'immoscout', ka: 'kleinanzeigen', wiro: 'wiro', nr: 'neuerostocker', fides: 'fides' }[prefix] || null;
+  if (['union', 'sued', 'warnow', 'mowo'].includes(prefix)) return prefix;
+  return (
+    { is24: 'immoscout', ka: 'kleinanzeigen', wiro: 'wiro', nr: 'neuerostocker', fides: 'fides' }[prefix] || null
+  );
 }
 
 export async function loadMatches(env, sourceKey) {
@@ -40,12 +43,17 @@ export function toMatch(listing, district, prio, jc, now) {
     id: listing.id,
     source: listing.source,
     title: listing.title.slice(0, 120),
+    excerpt: (listing.description || '').slice(0, 900),
     rooms: listing.rooms,
     size: listing.size,
     kalt: listing.kalt,
     nk: listing.nk ?? null,
     nkIncludesHeating: Boolean(listing.nkIncludesHeating),
     warm: listing.warm,
+    bulletin: Boolean(listing.bulletin),
+    unknownPrice: listing.unknownPrice,
+    availableFrom: listing.availableFrom,
+    publishedLabel: listing.publishedLabel,
     deposit: listing.deposit || listing.extra || null,
     district,
     address: listing.address,
@@ -79,14 +87,25 @@ export function applyStatus(match, status, now) {
 }
 
 /** Кнопки под сообщением о квартире; текущий статус отмечен галочкой. */
-export function listingKeyboard(listingId, url, current = 'new') {
+export function listingKeyboard(listingId, url, current = 'new', profile = null, listing = {}, hasAI = false) {
+  const open = { text: '🔗 Открыть', url };
+  if (listing.bulletin || new TextEncoder().encode(listingId).length > 49) return { inline_keyboard: [[open]] };
+  const base =
+    'Guten Tag, ich interessiere mich für Ihre Wohnung. Ich suche langfristig eine Wohnung für mich allein. Nach Absprache kann ich auch heute zur Besichtigung kommen. Wann würde es Ihnen passen?';
+  const signed = base + (profile?.name ? '\nViele Grüße, ' + profile.name : '');
+  const quick = { text: '⚡ Скопировать отклик', copy_text: { text: signed.length <= 256 ? signed : base } };
   const button = (status) => ({
     text: `${current === status ? '✅ ' : ''}${STATUSES[status].icon} ${STATUSES[status].label}`,
     callback_data: `st:${status}:${listingId}`,
   });
   return {
     inline_keyboard: [
-      [{ text: '✍️ Письмо', callback_data: `lt:${listingId}` }, { text: '🔗 Открыть', url }],
+      [quick, open],
+      [
+        { text: '✍️ Письмо', callback_data: `lt:${listingId}` },
+        { text: '📞 Звонок A2', callback_data: 'a2:' + listingId },
+      ],
+      ...(hasAI ? [[{ text: '🤖 Разбор', callback_data: 'ai:' + listingId }]] : []),
       [button('contacted'), button('replied')],
       [button('viewing'), button('rejected')],
     ],
