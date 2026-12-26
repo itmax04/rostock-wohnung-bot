@@ -1,9 +1,7 @@
-// Фильтры и оценки. Отбор: официальный порог Jobcenter (Bruttokalt ≤ 481,80 €), стоп-слова и город Росток.
-// Район, комнаты и площадь на отбор не влияют — только на пометку приоритета.
-
+// Сначала исключаем известные нарушения, затем проверяем достаточность данных.
 import {
   SEARCH,
-  JOBCENTER,
+  HEATING,
   PRIORITY_DISTRICTS,
   PRIORITY_ROOMS,
   ROSTOCK_ZIPS,
@@ -59,21 +57,47 @@ export function bruttokaltOf(listing) {
   return Math.round((listing.kalt + listing.nk) * 100) / 100;
 }
 
-export function warmGuide(listing) {
-  const type = Object.keys(JOBCENTER.heatingPerSqmYear).find((t) => (listing.heatingType || '').includes(t));
-  const rate = JOBCENTER.heatingPerSqmYear[type] || JOBCENTER.defaultHeatingPerSqmYear;
-  return SEARCH.bruttokaltLimit + ((listing.size || SEARCH.defaultArea) * rate) / 12;
+export async function loadLimit(env) {
+  return (await env.STATE.get('search:bruttokalt', 'json')) ?? SEARCH.bruttokaltLimit;
 }
 
-function priceRejectReason(listing) {
-  const limit = SEARCH.bruttokaltLimit;
-  const brutto = bruttokaltOf(listing);
-  if (brutto != null) return brutto > limit ? 'Bruttokalt выше ориентира' : null;
-  if (listing.kalt != null) return listing.kalt > limit ? 'Kalt выше ориентира' : null;
-  const total = listing.warm ?? listing.unknownPrice;
-  if (total != null)
-    return total > Math.max(SEARCH.discoveryMax, warmGuide(listing)) ? 'за пределами поиска' : null;
-  return listing.allowNoPrice || SEARCH.allowUnknownPrice ? null : 'цена не указана';
+export const euros = (n) => n.toFixed(2).replace('.', ',') + ' €';
+const cents = (n) => Math.round(n * 100);
+
+function heatRange(l) {
+  if (!(l.size > 0)) return null;
+  const fuel = l.heatingType || '';
+  const fuels = [
+    /fernw[aä]rme/i.test(fuel) && 'Fernwärme',
+    /\b(?:erdgas|gas)(?:heizung|etagenheizung)?\b/i.test(fuel) && 'Erdgas',
+    /(?:heizöl|ölheizung|^öl$)/i.test(fuel) && 'Heizöl',
+  ].filter(Boolean);
+  if (fuels.length !== 1) return null;
+  const rates = HEATING[fuels[0]];
+  // Без сведений о воде подтвердить можно лишь сумму, проходящую при обоих вариантах.
+  const rate = l.hotWater === 'central' || l.hotWater === 'local' ? rates[l.hotWater] : null;
+  const monthly = (r) => Math.floor((l.size * r * 100) / 12 + 1e-7);
+  return { min: monthly(rate ?? rates.local), max: monthly(rate ?? rates.central), fuel: fuels[0] };
+}
+
+function priceRejectReason(l, limit) {
+  const brutto = bruttokaltOf(l);
+  if (l.kalt > limit) return 'Kalt выше ориентира';
+  if (brutto > limit) return 'Bruttokalt выше ориентира';
+  const range = heatRange(l);
+  const max =
+    range?.max ??
+    (l.size > 0
+      ? Math.floor((l.size * Math.max(...Object.values(HEATING).map((r) => r.central)) * 100) / 12 + 1e-7)
+      : null);
+  if (max != null) {
+    if (l.heating != null && cents(l.heating) > max) return 'отопление выше ориентира';
+    if (l.warm != null && cents(l.warm) > cents(limit) + max) return 'Warmmiete выше ориентира';
+    if (l.unknownPrice != null && cents(l.unknownPrice) > cents(limit) + max) return 'цена выше ориентира';
+    if (l.warm != null && brutto != null && cents(l.warm) - cents(brutto) > max)
+      return 'доплата сверх Bruttokalt выше ориентира';
+  }
+  return null;
 }
 
 const months = [
@@ -109,9 +133,10 @@ export function moveIn(l) {
   return raw.match(/^20\d\d-\d\d-\d\d/)?.[0] || null;
 }
 
-export function rejectReason(listing) {
+export function rejectReason(listing, limit = SEARCH.bruttokaltLimit) {
   if (listing.removed) return 'снято с публикации';
-  if (SEARCH.moveBefore && moveIn(listing) >= SEARCH.moveBefore) return 'поздний въезд';
+  if (listing.rooms != null && (listing.rooms < SEARCH.minRooms || listing.rooms > SEARCH.maxRooms))
+    return 'число комнат';
   const text = [listing.title, listing.description]
     .filter(Boolean)
     .join('\n')
@@ -139,60 +164,73 @@ export function rejectReason(listing) {
   if (rent != null && rent > 0 && rent < 100) return 'возможно посуточно';
   const zip = (listing.address || '').match(/\b\d{5}\b/)?.[0];
   if (zip && !ROSTOCK_ZIPS.includes(zip)) return 'вне Ростока';
-  return priceRejectReason(listing);
+  return priceRejectReason(listing, limit);
 }
 
-/**
- * Оценка по лимиту Jobcenter (Bruttokaltmiete = Kaltmiete + Nebenkosten без отопления).
- * @returns {{ icon: string, text: string }}
- */
-export function jobcenterCheck(listing) {
-  const limit = JOBCENTER.bruttokaltLimit;
-  const limitText = `лимит ${limit.toFixed(2).replace('.', ',')} €`;
-
-  const brutto = bruttokaltOf(listing);
-  if (brutto != null) {
-    const icon = brutto <= limit - 10 ? '🟢' : brutto <= limit ? '🟡' : '🔴';
-    return {
-      icon,
-      text: `Bruttokalt ${brutto} € (Kalt ${listing.kalt} + NK ${listing.nk}, по объявлению) — ${limitText}`,
-    };
-  }
-
-  if (listing.unknownPrice != null) {
-    return { icon: '🟡', text: listing.unknownPrice + ' € в объявлении · уточните Kalt, NK и отопление' };
-  }
-  if (listing.warm != null) {
-    const guide = warmGuide(listing);
-    return {
-      icon: '🟡',
-      text: listing.warm + ' € warm · ориентир ≈ ' + Math.round(guide) + ' € · уточните разбивку',
-    };
-  }
-  if (listing.kalt != null) {
-    const left = (limit - listing.kalt).toFixed(2).replace('.', ',');
-    return { icon: '🟡', text: 'На NK без отопления остаётся ' + left + ' € · уточните расходы' };
-  }
-  return { icon: '🟡', text: 'Уточните стоимость и расходы' };
-}
-
-/** Отопление против нормы Jobcenter: площадь × норма по виду отопления / 12. Null, если данных нет. */
-export function heatingCheck(listing) {
-  if (listing.heating == null || listing.nkIncludesHeating) return null;
-  const type = Object.keys(JOBCENTER.heatingPerSqmYear).find((t) => (listing.heatingType || '').includes(t));
-  const rate = type ? JOBCENTER.heatingPerSqmYear[type] : JOBCENTER.defaultHeatingPerSqmYear;
-  if (!listing.size) return { icon: '🔥', text: `отопление ${listing.heating} €` };
-  const norm = Math.round((listing.size * rate) / 12);
-  const icon = listing.heating <= norm ? '✅' : '⚠️';
+export function jobcenterCheck(l, limit = SEARCH.bruttokaltLimit) {
+  const pending = (text) => ({ icon: '🟡', text, verified: false });
+  const reason = rejectReason(l, limit);
+  if (reason) return { icon: '🔴', text: reason, rejected: true, verified: false };
+  if (l.bulletin) return pending('Есть изменения на сайте, проверьте квартиры');
+  if (l.retryDetails) return pending('Детали пока недоступны');
+  const brutto = bruttokaltOf(l);
+  if (brutto == null || !(l.kalt > 0 && l.nk >= 0))
+    return pending(
+      l.kalt != null
+        ? 'Уточните NK без отопления, на них остаётся ' + euros(limit - l.kalt)
+        : 'Нужны Kaltmiete и NK без отопления',
+    );
+  if (!(l.rooms > 0)) return pending('Уточните число комнат');
+  if (!(l.size > 0)) return pending('Уточните площадь');
+  if (!(l.heating > 0)) return pending('Уточните сумму отопления');
+  if (l.warm != null && cents(l.warm) !== cents(brutto) + cents(l.heating))
+    return pending('Расходы не совпадают с Warmmiete');
+  const range = heatRange(l);
+  if (!range) return pending('Уточните источник отопления');
+  if (cents(l.heating) > range.min) return pending('Уточните способ нагрева воды');
   return {
-    icon,
-    text: `отопление ${listing.heating} € — норма ≈${norm} € (${listing.size} м², ${type || 'вид не указан'})`,
+    icon: '🟢',
+    verified: true,
+    text:
+      'Bruttokalt ' +
+      euros(brutto) +
+      ' из ' +
+      euros(limit) +
+      ' (Kalt ' +
+      euros(l.kalt) +
+      ' + NK ' +
+      euros(l.nk) +
+      ')',
+  };
+}
+
+export function heatingCheck(l) {
+  const range = heatRange(l);
+  if (!range || !(l.heating > 0)) return null;
+  const water =
+    l.hotWater === 'central'
+      ? 'центральная ГВС'
+      : l.hotWater === 'local'
+        ? 'индивидуальная ГВС'
+        : 'нагрев воды неизвестен, взят меньший порог';
+  return {
+    icon: cents(l.heating) <= range.min ? '✅' : '⚠️',
+    text:
+      'Отопление ' +
+      euros(l.heating) +
+      ' из ' +
+      euros(range.min / 100) +
+      ' (' +
+      range.fuel +
+      ', ' +
+      water +
+      ')',
   };
 }
 
 /**
  * Приоритет по вашим критериям: 2 комнаты и основной район. Влияет только на порядок и пометку.
- * @returns {{ score: number, label: string }} score 2 — оба критерия, 1 — один, 0 — ни одного.
+ * @returns {{ score: number, rank: number, label: string }} score 2 — оба критерия, 1 — один, 0 — ни одного.
  */
 export function priority(listing, district) {
   const rooms = listing.rooms;
@@ -200,12 +238,19 @@ export function priority(listing, district) {
   const mainDistrict = district != null && containsAny(district, PRIORITY_DISTRICTS) != null;
   const score = (twoRooms ? 1 : 0) + (mainDistrict ? 1 : 0);
 
+  const date = moveIn(listing);
+  const early = date
+    ? date < SEARCH.moveBefore
+    : /\b(?:sofort|ab sofort)\b/i.test(listing.availableFrom || listing.title + ' ' + listing.description);
+  const preferredArea = listing.size >= SEARCH.preferredMinArea && listing.size <= SEARCH.preferredMaxArea;
+  const rank = (twoRooms ? 8 : 0) + (early ? 4 : 0) + (preferredArea ? 2 : 0) + (mainDistrict ? 1 : 0);
   const roomsText = rooms == null ? 'комнаты не указаны' : `${String(rooms).replace('.', ',')} комн.`;
   const where = district || 'район не определён';
-  if (score === 2) return { score, label: `⭐⭐ <b>ПРИОРИТЕТ:</b> 2 комнаты, основной район (${where})` };
-  if (twoRooms) return { score, label: `⭐ 2 комнаты · ${where}` };
-  if (mainDistrict) return { score, label: `⭐ Основной район (${where}) · ${roomsText}` };
-  return { score, label: `${roomsText} · ${where}` };
+  if (score === 2)
+    return { score, rank, label: `⭐⭐ <b>ПРИОРИТЕТ:</b> 2 комнаты, основной район (${where})` };
+  if (twoRooms) return { score, rank, label: `⭐ 2 комнаты · ${where}` };
+  if (mainDistrict) return { score, rank, label: `⭐ Основной район (${where}) · ${roomsText}` };
+  return { score, rank, label: `${roomsText} · ${where}` };
 }
 
 /** Список предупреждений о возможном мошенничестве. */
