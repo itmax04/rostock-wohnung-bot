@@ -1,31 +1,42 @@
-import { districtOf, rejectReason, priority, jobcenterCheck } from './filters.js';
+import { districtOf, priority, jobcenterCheck, loadLimit, rejectReason } from './filters.js';
 import { listingKeyboard, loadMatches, saveMatches, toMatch } from './store.js';
 import { loadProfile } from './letters.js';
-import { call, sendListing, escapeHtml } from './telegram.js';
+import { sendListing } from './telegram.js';
 
 const HOUR = 3600000;
 const DAY = 24 * HOUR;
 const MAX_MESSAGES = 5;
 const MAX_DETAILS = 6;
 const amount = (l) => l.kalt ?? l.warm ?? l.unknownPrice;
-const signature = (l) => [l.kalt, l.warm, l.unknownPrice, l.nk, l.title].join('|');
+const signature = (l) =>
+  [
+    l.kalt,
+    l.warm,
+    l.unknownPrice,
+    l.nk,
+    l.heating,
+    l.heatingType,
+    l.hotWater,
+    l.rooms,
+    l.size,
+    l.availableFrom,
+    l.title,
+    l.description?.slice(0, 200),
+  ].join('|');
 
-// Сохраняем очередь, даже если объявление уже ушло со страницы выдачи.
-export async function scan(env, key, source, state, listings, now, format, correctionsOnly = false) {
+// matches содержит только историю отправок. Очередь и неподтверждённые варианты
+// храним отдельно, чтобы не смешивать их с откликами и не рассылать повторно.
+export async function scan(env, key, source, state, listings, now, format, limit) {
+  limit ??= await loadLimit(env);
   const matches = await loadMatches(env, key);
   const pending = (state.pending ||= {});
-  const stats = state.stats;
-  const skips = (stats.skips ||= {});
+  state.possible ||= {};
+  state.active ||= {};
+  const skips = (state.stats.skips ||= {});
   const count = (reason) => {
     const group = reason.startsWith('стоп-') ? 'текст' : reason;
     skips[group] = (skips[group] || 0) + 1;
   };
-  const last = state.active || {};
-  const active = (state.active = {});
-  for (const [id, ts] of Object.entries(last)) {
-    if (correctionsOnly || (now - ts < DAY && !matches[id]?.bulletin)) active[id] = ts;
-  }
-  state.rejected = Object.fromEntries(Object.entries(state.rejected || {}).filter(([, v]) => v.until > now));
   let dirty = false;
   for (const [id, m] of Object.entries(matches)) {
     if (m.foundAt < now - 90 * DAY) {
@@ -33,164 +44,157 @@ export async function scan(env, key, source, state, listings, now, format, corre
       dirty = true;
     }
   }
+  if (state.limit !== limit) {
+    state.limit = limit;
+    state.rejected = {};
+    state.possible = {};
+    state.active = {};
+    // При смене порога повторно проверяем следующие выдачи. Историю не сбрасываем.
+  }
+  const hide = (id) => {
+    delete state.active[id];
+    delete state.possible[id];
+    delete pending[id];
+  };
+  for (const [id, ts] of Object.entries(state.active)) if (now - ts >= DAY) delete state.active[id];
+  for (const [id, m] of Object.entries(state.possible)) {
+    if (now - m.seen >= DAY || m.bulletin) delete state.possible[id];
+  }
+  for (const [id, item] of Object.entries(pending)) {
+    if (item.correction || now - item.since > DAY || matches[id]?.status === 'rejected') hide(id);
+  }
+  for (const [id, item] of Object.entries(state.rejected || {})) {
+    if (now >= item.until) delete state.rejected[id];
+  }
+  state.rejected ||= {};
   for (const l of listings) {
     const id = l.id;
     if (!id || !/^https:\/\//i.test(l.url)) continue;
-    if (pending[id]?.correction) continue;
     const previous = matches[id];
     const sig = signature(l);
-    const reason = rejectReason(l);
-    if (reason || state.rejected[id]?.sig === sig) {
+    const reason = rejectReason(l, limit);
+    if (reason || previous?.status === 'rejected' || state.rejected[id]?.sig === sig) {
       if (reason) count(reason);
-      delete pending[id];
-      delete active[id];
+      hide(id);
       continue;
     }
-    active[id] = now;
-    const cheaper = amount(l) != null && previous && amount(l) < (previous.listPrice ?? amount(previous));
-    const reopened = l.bulletin && !last[id];
+    const cached = state.possible[id];
+    if (cached?.sig === sig && now < cached.until && !pending[id]) {
+      cached.seen = now;
+      continue;
+    }
     if (
-      previous &&
-      !previous.invalidSig &&
-      !previous.retryDetails &&
-      !reopened &&
-      (!cheaper || previous.status !== 'new')
+      previous?.verified &&
+      previous.sig === sig &&
+      state.active[id] &&
+      now - previous.checkedAt < HOUR &&
+      !pending[id]
     ) {
-      delete pending[id];
-      continue;
-    }
-    if (previous?.status === 'rejected') {
-      delete pending[id];
+      state.active[id] = now;
       continue;
     }
     const old = pending[id];
-    pending[id] = { listing: l, since: old?.since ?? now, sig, cheaper, tries: old?.tries || 0 };
+    if (cached?.sig !== sig) delete state.possible[id];
+    delete state.active[id];
+    pending[id] = { listing: l, since: old?.since ?? now, sig, tries: old?.sig === sig ? old.tries || 0 : 0 };
   }
 
   const queue = Object.values(pending)
-    .map((item) => {
-      const l = item.listing;
-      return {
-        ...item,
-        rank: item.correction
-          ? 1000
-          : priority(l, districtOf(l)).score +
-            (l.rooms >= 1 && l.rooms < 3 ? 3 : 0) +
-            Math.floor((now - item.since) / 600000) -
-            item.tries,
-      };
-    })
+    .map((item) => ({
+      ...item,
+      rank:
+        priority(item.listing, districtOf(item.listing)).rank +
+        Math.floor((now - item.since) / 180000) -
+        item.tries,
+    }))
     .sort((a, b) => b.rank - a.rank || a.since - b.since);
   let sent = 0,
     details = 0,
     attempts = 0,
     profile;
   for (const item of queue) {
-    if (correctionsOnly && !item.correction) continue;
+    if (attempts >= MAX_MESSAGES) break;
     let l = item.listing;
     const id = l.id;
     const old = matches[id];
-    if ((now - item.since > DAY && !old?.retryDetails) || old?.status === 'rejected') {
-      delete pending[id];
-      continue;
-    }
-    if (attempts >= MAX_MESSAGES) break;
-    if (!item.correction && source.enrich) {
-      if (now < state.detailsPaused || details >= (source.maxDetails || MAX_DETAILS)) {
-        if (old?.retryDetails) continue;
+    if (source.enrich) {
+      if (now < state.detailsPaused || details >= (source.maxDetails || MAX_DETAILS)) continue;
+      details++;
+      try {
+        l = await source.enrich(l);
+      } catch {
         l = { ...l, retryDetails: true };
+      }
+      if (l.blocked) state.detailsPaused = now + HOUR;
+    }
+    const jc = jobcenterCheck(l, limit);
+    if (!jc.verified) {
+      if (jc.rejected) {
+        count(jc.text);
+        state.rejected[id] = { sig: item.sig, until: now + (key === 'kleinanzeigen' ? 6 : 1) * HOUR };
+        hide(id);
       } else {
-        details++;
-        try {
-          l = await source.enrich(l);
-        } catch {
-          l = { ...l, retryDetails: true };
-        }
+        state.possible[id] = {
+          id,
+          sig: item.sig,
+          seen: now,
+          until: now + (l.retryDetails ? 15 * 60000 : HOUR),
+          title: l.title.slice(0, 120),
+          url: l.url,
+          source: l.source,
+          bulletin: l.bulletin,
+          rooms: l.rooms,
+          size: l.size,
+          kalt: l.kalt,
+          warm: l.warm,
+          unknownPrice: l.unknownPrice,
+          reason: jc.text,
+          rank: priority(l, districtOf(l)).rank,
+        };
+        if (!l.retryDetails || ++pending[id].tries >= 3) delete pending[id];
       }
-    }
-    if (l.blocked) state.detailsPaused = now + HOUR;
-    const update = old?.retryDetails && old.msgId;
-    const reject = item.correction || rejectReason(l);
-    if (!item.correction && l.retryDetails && update && item.tries < 3) {
-      pending[id].tries++;
       continue;
     }
-    if (reject) {
-      if (!item.correction) count(reject);
-      if (update) {
-        pending[id].correction = reject;
-        attempts++;
-        try {
-          await call(env, 'editMessageText', {
-            message_id: old.msgId,
-            text:
-              '⚠️ После проверки: ' +
-              escapeHtml(reject) +
-              '\n<a href="' +
-              escapeHtml(l.url) +
-              '">Проверить объявление</a>',
-          });
-        } catch (e) {
-          if (!/message (?:is not modified|to edit not found)/i.test(e.message)) {
-            pending[id].tries++;
-            if (/429|too many requests/i.test(e.message)) break;
-            continue;
-          }
-        }
-        old.retryDetails = false;
-        old.invalidSig = item.sig;
-        dirty = true;
-      }
-      state.rejected[id] = { sig: item.sig, until: now + (key === 'kleinanzeigen' ? 6 : 1) * HOUR };
-      delete pending[id];
-      delete active[id];
-      continue;
-    }
+
     const district = districtOf(l);
-    const m = toMatch(l, district, priority(l, district), jobcenterCheck(l), item.since);
-    if (old && !l.bulletin)
-      Object.assign(m, { events: old.events, status: old.status, foundAt: old.foundAt, markedAt: old.markedAt });
+    const m = toMatch(l, district, priority(l, district), jc, item.since);
+    if (old)
+      Object.assign(m, {
+        events: old.events,
+        status: old.status,
+        foundAt: old.foundAt,
+        markedAt: old.markedAt,
+        msgId: old.msgId,
+        sentAt: old.sentAt,
+      });
     m.listPrice = amount(item.listing);
-    m.retryDetails = Boolean(l.retryDetails && item.tries < 3);
-    if (profile === undefined) profile = await loadProfile(env);
-    const reply_markup = listingKeyboard(id, l.url, m.status, profile, m, Boolean(env.AI));
-    const text = (item.cheaper ? '📉 Цена снизилась\n' : '') + format(l, district);
-    attempts++;
-    try {
-      if (update) {
-        m.msgId = old.msgId;
-        m.sentAt = old.sentAt;
-        await call(env, 'editMessageText', {
-          message_id: m.msgId,
-          text,
-          reply_markup,
-          link_preview_options: { is_disabled: true },
-        });
-      } else {
-        // Отправка текстом не ждёт загрузки картинки. Можно уточнить цену в том же сообщении.
-        const quiet = l.rooms != null && (l.rooms < 1 || l.rooms >= 3);
-        const result = await sendListing(env, text, null, reply_markup, quiet);
+    m.sig = item.sig;
+    m.checkedAt = now;
+    const cheaper =
+      old && old.status === 'new' && m.listPrice != null && m.listPrice < (old.listPrice ?? amount(old));
+    if (!old || old.invalidSig || cheaper) {
+      if (profile === undefined) profile = await loadProfile(env);
+      const keyboard = listingKeyboard(id, l.url, m.status, profile, m, Boolean(env.AI));
+      const text = (cheaper ? '📉 Цена снизилась\n' : '') + format(l, district, limit);
+      attempts++;
+      try {
+        const result = await sendListing(env, text, null, keyboard);
         m.msgId = result.result.message_id;
         m.sentAt = Date.now();
         sent++;
+      } catch (e) {
+        pending[id].tries++;
+        if (/429|too many requests/i.test(e.message)) break;
+        continue;
       }
-    } catch (e) {
-      pending[id].tries++;
-      if (update && /message (?:is not modified|to edit not found)/i.test(e.message)) {
-        old.retryDetails = false;
-        dirty = true;
-        delete pending[id];
-      }
-      if (/429|too many requests/i.test(e.message)) break;
-      continue;
     }
     matches[id] = m;
-    active[id] = now;
     dirty = true;
-    if (m.retryDetails) pending[id].tries++;
-    else delete pending[id];
+    state.active[id] = now;
+    delete state.possible[id];
+    delete pending[id];
   }
   if (dirty) await saveMatches(env, key, matches);
-  stats.sent += sent;
+  state.stats.sent += sent;
   return { key, total: listings.length, sent, pending: Object.keys(pending).length };
 }

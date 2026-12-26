@@ -13,6 +13,11 @@ const flat = (n) => ({
   id: 'ka:' + n,
   url: 'https://example.org/' + n,
   kalt: 410,
+  size: 45,
+  nk: 50,
+  heating: 60,
+  heatingType: 'Fernwärme',
+  hotWater: 'central',
   rooms: 2,
   title: 'Wohnung',
   address: '18106 Rostock, Evershagen',
@@ -58,39 +63,43 @@ test('Очередь доставляет остаток после ухода �
   assert.equal(new Set(calls.map((c) => c.reply_markup.inline_keyboard[0][1].url)).size, 8);
 });
 
-test('Неудача exposé: отправка сразу и исправление той же карточки, сохранение статуса', async (t) => {
+test('После ошибки ждём exposé, затем одна отправка и сохранение статуса', async (t) => {
   const { run, calls, env } = setup(t);
   await run([flat(1)], {
     enrich() {
       throw Error('unavailable');
     },
   });
-  assert.match(calls[0].text, /Детали/);
+  assert.equal(calls.length, 0);
+  await run([], { enrich: (l) => ({ ...l, nk: 50 }) });
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].text, /460,00/);
   await handleUpdate(env, {
     callback_query: { id: 'c', data: 'st:contacted:ka:1', message: { chat: { id: 42 }, message_id: 1 } },
   });
-  await run([], { enrich: (l) => ({ ...l, nk: 50 }) });
-  assert.equal(calls.at(-1).method, 'editMessageText');
-  assert.equal(calls.at(-1).message_id, 1);
-  assert.match(calls.at(-1).text, /460/);
+  await run([flat(1)], {}, Date.now() + 3600001);
+  assert.equal(calls.filter((c) => c.method === 'sendMessage').length, 1);
   assert.equal((await env.STATE.get('matches:kleinanzeigen', 'json'))['ka:1'].status, 'contacted');
 });
 
-test('Подтверждённый отказ после временной ошибки обновляет карточку', async (t) => {
+test('Отказ после временной ошибки проходит без Telegram', async (t) => {
   const { run, calls, state } = setup(t);
   await run([flat(1)], { enrich: (l) => ({ ...l, retryDetails: true }) });
   await run([flat(1)], { enrich: (l) => ({ ...l, nk: 150 }) });
-  assert.match(calls[1].text, /После проверки/);
+  assert.equal(calls.length, 0);
   assert.equal(Object.keys(state.active).length, 0);
+  assert.deepEqual(state.possible, {});
 });
-test('Повторная публикация сигнала после 1→0→1', async (t) => {
-  const { run, calls } = setup(t);
+test('Сигнал о числе квартир виден только в возможных до исчезновения', async (t) => {
+  const { run, calls, state } = setup(t);
   const items = [{ ...flat(1), bulletin: true }];
   await run(items);
-  await run(items);
+  assert.ok(state.possible['ka:1']);
   await run([]);
+  assert.deepEqual(state.possible, {});
   await run(items);
-  assert.equal(calls.length, 2);
+  assert.ok(state.possible['ka:1']);
+  assert.equal(calls.length, 0);
 });
 test('Сниженная цена приходит один раз', async (t) => {
   const { run, calls } = setup(t);
@@ -190,24 +199,27 @@ test('После исправления цены в деталях карточ�
   await run([flat(2)], { enrich: (l) => ({ ...l, retryDetails: true }) }, now);
   await run([flat(2)], { enrich: (l) => ({ ...l, nk: 150 }) }, now + 2000);
   await run([flat(2)], { enrich: (l) => ({ ...l, nk: 50 }) }, now + 7 * 3600000);
-  assert.equal(calls.length, 3);
-  assert.match(calls[2].text, /460/);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].text, /460/);
 });
-test('Ошибка Telegram при коррекции не теряет объявление', async (t) => {
+test('Ошибка Telegram при отправке проверенного варианта сохраняет очередь', async (t) => {
   const { run, state, calls } = setup(t);
-  await run([flat(1)], { enrich: (l) => ({ ...l, retryDetails: true }) });
   globalThis.fetch.mock.mockImplementationOnce(async () =>
     Response.json({ ok: false, description: 'Too Many Requests' }),
   );
-  const source = { enrich: (l) => ({ ...l, nk: 150 }) };
-  await run([flat(1)], source);
+  await run([flat(1)]);
   assert.ok(state.pending['ka:1']);
-  await run([], source);
-  assert.match(calls.at(-1).text, /После проверки/);
+  await run([]);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].text, /460/);
 });
 test('В Gmail учитывается следующая страница, курсор после успешной отправки', () => {
   const script = readFileSync('mail/Code.gs', 'utf8');
-  const props = { SINCE: '10', MAIL_URL: 'https://bot.example.workers.dev/mail', MAIL_SECRET: 'x'.repeat(32) };
+  const props = {
+    SINCE: '10',
+    MAIL_URL: 'https://bot.example.workers.dev/mail',
+    MAIL_SECRET: 'x'.repeat(32),
+  };
   const pages = [],
     sent = [];
   const ctx = {
@@ -246,15 +258,15 @@ test('В Gmail учитывается следующая страница, ку�
   assert.deepEqual(sent, ['11111111', '22222222']);
   assert.ok(Number(props.SINCE) > 10);
 });
-test('Квартиры за пределами 1–2 комнат идут тихо. Актуальные получают звук', async (t) => {
+test('Квартиры за пределами 1–2 комнат исключаются. Актуальные получают звук', async (t) => {
   const { run, calls } = setup(t);
   await run([{ ...flat(1), rooms: 3 }, flat(2)]);
   assert.deepEqual(
     calls.map((c) => c.disable_notification),
-    [false, true],
+    [false],
   );
 });
-test('При блокировке деталей продолжается первичная отправка', async (t) => {
+test('При блокировке деталей очередь ждёт без отправки', async (t) => {
   const { run, calls } = setup(t);
   let requests = 0;
   await run([flat(1), flat(2)], {
@@ -264,7 +276,7 @@ test('При блокировке деталей продолжается пер
     },
   });
   assert.equal(requests, 1);
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 0);
 });
 test('Недельный отчёт, подсказки A2 и шаблоны доступны владельцу', async (t) => {
   const { env, calls } = setup(t);
@@ -276,7 +288,11 @@ test('Недельный отчёт, подсказки A2 и шаблоны д�
 });
 test('Почта не сдвигает курсор после ошибки доставки', () => {
   const script = readFileSync('mail/Code.gs', 'utf8');
-  const props = { SINCE: '10', MAIL_URL: 'https://bot.example.workers.dev/mail', MAIL_SECRET: 'x'.repeat(32) };
+  const props = {
+    SINCE: '10',
+    MAIL_URL: 'https://bot.example.workers.dev/mail',
+    MAIL_SECRET: 'x'.repeat(32),
+  };
   const ctx = {
     PropertiesService: {
       getScriptProperties: () => ({
@@ -300,22 +316,82 @@ test('Почта не сдвигает курсор после ошибки до
   assert.throws(() => vm.runInNewContext(script + '\ncheckRostock()', ctx), /подключение/);
   assert.equal(props.SINCE, '10');
 });
-test('Подтверждённое исправление не зависит от доступности сайта после ошибки Telegram', async (t) => {
-  const { run, state, calls } = setup(t);
-  await run([flat(1)], { enrich: (l) => ({ ...l, retryDetails: true }) });
-  globalThis.fetch.mock.mockImplementationOnce(async () =>
-    Response.json({ ok: false, description: 'Too Many Requests' }),
-  );
-  await run([flat(1)], { enrich: (l) => ({ ...l, nk: 150 }) });
-  assert.ok(state.pending['ka:1'].correction);
-  let requests = 0;
+test('Старая очередь исправлений не рассылает предупреждения и не теряет историю', async (t) => {
+  const { run, calls, env, state } = setup(t);
+  const old = { ...flat(1), retryDetails: true, foundAt: Date.now(), status: 'contacted', msgId: 9 };
+  await env.STATE.put('matches:kleinanzeigen', JSON.stringify({ 'ka:1': old }));
+  state.pending = { 'ka:1': { listing: flat(1), since: Date.now(), correction: 'поздний въезд' } };
+  await run([]);
+  await run([flat(1)]);
+  assert.equal(calls.length, 0);
+  assert.equal((await env.STATE.get('matches:kleinanzeigen', 'json'))['ka:1'].status, 'contacted');
+  assert.equal(state.pending['ka:1'], undefined);
+});
+test('Детали, отклонённые после сбоя, не оставляют карточку в Telegram', async (t) => {
+  const { run, calls } = setup(t);
   await run([flat(1)], {
     enrich: () => {
-      requests++;
-      throw Error('unavailable');
+      throw Error('offline');
     },
   });
-  assert.equal(requests, 0);
-  assert.match(calls.at(-1).text, /После проверки/);
-  assert.equal(state.pending['ka:1'], undefined);
+  await run([flat(1)], { enrich: (l) => ({ ...l, warm: 720, nk: 70, heating: 240 }) });
+  assert.equal(calls.length, 0);
+});
+test('Список возможных отдельно от /all, настройка только владельцем и сброс', async (t) => {
+  const { run, calls, state, env } = setup(t);
+  const cmd = async (text, id = 42) => {
+    await handleUpdate(env, { message: { chat: { id }, text } });
+    return calls.at(-1)?.text;
+  };
+  await run([{ ...flat(7), heating: null }, flat(8)]);
+  await env.STATE.put('state:kleinanzeigen', JSON.stringify(state));
+  assert.match(await cmd('/possible'), /example.org\/7/);
+  assert.doesNotMatch(calls.at(-1).text, /example.org\/8/);
+  assert.match(await cmd('/all'), /example.org\/8/);
+  assert.doesNotMatch(calls.at(-1).text, /example.org\/7/);
+  await cmd('/limit 300', 43);
+  assert.match(await cmd('/limit'), /481,80/);
+  assert.match(await cmd('/limit 450,50'), /450,50/);
+  await cmd('/limit -20');
+  assert.match(await cmd('/limit'), /450,50/);
+  assert.doesNotMatch(await cmd('/all'), /example.org\/8/);
+  assert.doesNotMatch(await cmd('/possible'), /example.org\/7/);
+  assert.match(await cmd('/limit reset'), /481,80/);
+});
+
+test('Проверка перед отправкой, приоритет, обновление цены и персонального порога без дублей', async (t) => {
+  const { run, env, calls } = setup(t);
+  const early = { ...flat(2), availableFrom: 'Februar 2027' };
+  const late = { ...flat(1), availableFrom: 'Mai 2027', size: 60 };
+  const queue = [late, early, { ...flat(3), rooms: 1 }];
+  await run(queue, { maxDetails: 1, enrich: (l) => l });
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].text, /example.org\/2/);
+  await run(queue);
+  assert.equal(calls.length, 3);
+  assert.match(calls[1].text, /example.org\/1/);
+  await handleUpdate(env, { message: { chat: { id: 42 }, text: '/limit 455' } });
+  await run(queue);
+  await handleUpdate(env, { message: { chat: { id: 42 }, text: '/limit reset' } });
+  await run(queue);
+  assert.equal(calls.filter((c) => c.reply_markup).length, 3);
+});
+
+test('Меню обновляется и сверяется один раз без смены webhook', async (t) => {
+  const { env, calls } = setup(t);
+  env.TELEGRAM_TOKEN = 'test';
+  t.mock.method(SOURCES.immoscout, 'fetch', async () => []);
+  globalThis.fetch.mock.mockImplementation(async (url, opts) => {
+    const method = url.split('/').pop();
+    calls.push({ method, ...JSON.parse(opts.body) });
+    return Response.json({ ok: true, result: method === 'getMyCommands' ? calls[0].commands : true });
+  });
+  for (let i = 0; i < 2; i++)
+    await bot.scheduled({ cron: '*/2 * * * *', scheduledTime: Date.UTC(2026, 11, 26, 12, i * 2) }, env);
+  assert.deepEqual(
+    calls.map((c) => c.method),
+    ['setMyCommands', 'getMyCommands'],
+  );
+  for (const cmd of ['limit', 'possible', 'all', 'help'])
+    assert.ok(calls[0].commands.some((c) => c.command === cmd));
 });

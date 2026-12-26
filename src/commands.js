@@ -1,3 +1,5 @@
+import { SEARCH } from './config.js';
+import { loadLimit, euros, jobcenterCheck } from './filters.js';
 import { phone, templates, week, explain } from './assist.js';
 // Команды и кнопки Telegram (webhook).
 
@@ -20,6 +22,8 @@ const NO_REPLY_DAYS = 3;
 const MESSAGE_LIMIT = 3800; // у Telegram лимит 4096 символов
 
 const COMMANDS = [
+  { command: 'possible', description: 'Варианты, где нужно уточнить условия' },
+  { command: 'limit', description: 'Посмотреть или изменить порог Bruttokalt' },
   { command: 'call', description: 'Звонок арендодателю на немецком A2' },
   { command: 'texts', description: 'Шаблоны, документы и проверка заявки' },
   { command: 'week', description: 'Скорость и результаты за неделю' },
@@ -30,6 +34,8 @@ const COMMANDS = [
 ];
 
 const ALIASES = {
+  possible: ['/possible'],
+  limit: ['/limit'],
   call: ['/call'],
   texts: ['/texts'],
   week: ['/week'],
@@ -49,7 +55,11 @@ function commandOf(text) {
 
 function berlinTime(ts) {
   return ts
-    ? new Date(ts).toLocaleString('de-DE', { timeZone: 'Europe/Berlin', dateStyle: 'short', timeStyle: 'short' })
+    ? new Date(ts).toLocaleString('de-DE', {
+        timeZone: 'Europe/Berlin',
+        dateStyle: 'short',
+        timeStyle: 'short',
+      })
     : '—';
 }
 
@@ -59,12 +69,9 @@ async function loadStates(env) {
   return states;
 }
 
-/** Объявление ещё на сайте? Если источник давно не отвечал, считаем, что да (не знаем). */
 function isActive(match, states) {
-  if (match.invalidSig) return false;
-  const state = states[match.sourceKey] || {};
-  const sourceFresh = state.lastOkAt && Date.now() - state.lastOkAt < 2 * HOUR;
-  return !sourceFresh || Boolean(state.active?.[match.id]);
+  const seen = states[match.sourceKey]?.active?.[match.id];
+  return Boolean(match.verified && !match.invalidSig && seen && Date.now() - seen < DAY);
 }
 
 function stars(score) {
@@ -107,21 +114,75 @@ async function sendChunks(env, header, lines) {
   if (chunk) await sendText(env, chunk);
 }
 
+async function commandPossible(env) {
+  const [states, limit] = await Promise.all([loadStates(env), loadLimit(env)]);
+  const items = Object.values(states)
+    .filter((s) => s.limit === limit)
+    .flatMap((s) => Object.values(s.possible || {}))
+    .filter((m) => Date.now() - m.seen < DAY)
+    .sort((a, b) => b.rank - a.rank || b.seen - a.seen);
+  if (!items.length) return sendText(env, 'Сейчас нет вариантов на уточнение. Проверенные квартиры — /all.');
+  const lines = items.map(
+    (m) =>
+      '🟡 <a href="' +
+      escapeHtml(m.url) +
+      '">' +
+      escapeHtml(m.source) +
+      '</a> · ' +
+      escapeHtml(factsOf(m)) +
+      (m.bulletin ? '' : '\n' + escapeHtml(m.title)) +
+      '\n' +
+      escapeHtml(m.reason),
+  );
+  return sendChunks(
+    env,
+    '<b>Требуют уточнения · ' + items.length + '</b>\nЗа последние сутки. Условия не подтверждены.',
+    lines,
+  );
+}
+
+async function commandLimit(env, text) {
+  const arg = text.trim().split(/\s+/).slice(1).join(' ').toLowerCase();
+  const usage = 'Например, <code>/limit 470,50</code> или <code>/limit reset</code> для сброса.';
+  if (arg) {
+    const limit = arg === 'reset' ? SEARCH.bruttokaltLimit : Number(arg.replace(',', '.'));
+    if (arg !== 'reset' && (!/^\d{1,4}([,.]\d{1,2})?$/.test(arg) || limit <= 0))
+      return sendText(env, 'Введите положительную сумму в евро без знака валюты. ' + usage);
+    await env.STATE.put('search:bruttokalt', JSON.stringify(limit));
+  }
+  const current = await loadLimit(env);
+  return sendText(
+    env,
+    'Порог Bruttokalt в месяц <b>' +
+      euros(current) +
+      '</b> (Kaltmiete + NK без отопления). Отопление проверяю отдельно.\n' +
+      'Указывайте только порог без отопления. Это настройка поиска, решение принимает Jobcenter.\n' +
+      (arg ? 'Списки обновятся при ближайших проверках.\n' : '') +
+      usage,
+  );
+}
+
 async function commandAll(env) {
+  const limit = await loadLimit(env);
   const [all, states] = await Promise.all([loadAllMatches(env, Object.keys(SOURCES)), loadStates(env)]);
   const statusOrder = { viewing: 0, replied: 1, contacted: 2, new: 3 };
   const visible = all
-    .filter((m) => m.status !== 'rejected' && isActive(m, states))
-    .sort((a, b) => b.score - a.score || statusOrder[a.status] - statusOrder[b.status] || b.foundAt - a.foundAt);
+    .filter((m) => m.status !== 'rejected' && isActive(m, states) && jobcenterCheck(m, limit).verified)
+    .sort(
+      (a, b) => b.rank - a.rank || statusOrder[a.status] - statusOrder[b.status] || b.foundAt - a.foundAt,
+    );
   const rejected = all.filter((m) => m.status === 'rejected').length;
   const gone = all.filter((m) => m.status !== 'rejected' && !isActive(m, states)).length;
 
   if (visible.length === 0) {
-    await sendText(env, '🏠 Сейчас подходящих актуальных квартир нет. Как только появятся — пришлю.');
+    await sendText(
+      env,
+      '🏠 Сейчас подходящих актуальных квартир нет. Пришлю, когда появятся. Варианты на уточнение — /possible.',
+    );
     return;
   }
   const footer = [];
-  if (gone) footer.push(`${gone} больше не видны в выдаче`);
+  if (gone) footer.push(`${gone} скрыты или уже неактуальны`);
   if (rejected) footer.push(`${rejected} отмечены ❌`);
   const header =
     `🏠 <b>Актуальные квартиры: ${visible.length}</b>\n` +
@@ -143,7 +204,8 @@ export async function activitySummary(env, since) {
   const byScore = [2, 1, 0].map((s) => found.filter((m) => m.score === s).length);
   const waiting = all
     .filter(
-      (m) => m.status === 'contacted' && m.events?.contacted && now - m.events.contacted > NO_REPLY_DAYS * DAY,
+      (m) =>
+        m.status === 'contacted' && m.events?.contacted && now - m.events.contacted > NO_REPLY_DAYS * DAY,
     )
     .sort((a, b) => a.events.contacted - b.events.contacted);
   const contactedTotal = total('contacted');
@@ -243,9 +305,11 @@ async function commandHelp(env) {
       `Круглосуточно проверяю ${Object.values(SOURCES)
         .map((x) => x.name)
         .join(', ')} ` +
-      'и показываю также варианты, где нужно уточнить расходы.\n\n' +
+      'и присылаю только проверенные по расходам варианты на 1–2 комнаты. В приоритете 2 комнаты, 30–55 м² и въезд до весны. Решение принимает Jobcenter.\n\n' +
       '<b>Команды</b>\n' +
       '/all — все актуальные квартиры («все»)\n' +
+      '/possible — предложения с неполными данными за сутки\n' +
+      '/limit — порог Bruttokalt без отопления и его изменение\n' +
       '/stats — статистика за сутки и работа источников («стат»)\n' +
       '/profile — подпись для писем: имя, возраст, телефон\n' +
       '/week — результаты по источникам\n/call — звонок A2\n/texts — документы и шаблоны\n/help — эта подсказка\n\n' +
@@ -348,6 +412,8 @@ export async function handleUpdate(env, update) {
 
   const text = update.message?.text || '';
   const cmd = commandOf(text);
+  if (cmd === 'possible') return commandPossible(env);
+  if (cmd === 'limit') return commandLimit(env, text);
   if (cmd === 'call') return sendText(env, phone);
   if (cmd === 'texts') return sendText(env, templates);
   if (cmd === 'week') return week(env);
@@ -373,4 +439,16 @@ export async function setupTelegram(env, origin) {
   );
   const commands = await call(env, 'setMyCommands', { commands: COMMANDS }, { withChat: false });
   return { webhook: webhook.ok, commands: commands.ok };
+}
+
+// Обновляем только меню при смене команд, сохраняя webhook и входящую очередь.
+export async function syncCommands(env) {
+  const version = JSON.stringify(COMMANDS);
+  if ((await env.STATE.get('menu:commands')) === version) return;
+  await call(env, 'setMyCommands', { commands: COMMANDS }, { withChat: false });
+  const { result } = await call(env, 'getMyCommands', {}, { withChat: false });
+  if (!COMMANDS.every((c) => result?.some((r) => r.command === c.command && r.description === c.description)))
+    throw Error('Меню Telegram не подтверждено');
+  await env.STATE.put('menu:commands', version);
+  console.log('Telegram menu verified', COMMANDS.length);
 }

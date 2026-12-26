@@ -11,9 +11,6 @@ function requestSite(url, options) {
   return fetch(url, { ...options, signal: AbortSignal.timeout(9000) });
 }
 
-// Kaltmiete сама по себе не может быть больше порога Bruttokalt — так порталы сразу отсекают лишнее.
-const MAX_KALT = Math.ceil(SEARCH.bruttokaltLimit);
-
 function parseNumber(text) {
   if (text == null) return null;
   const m = String(text)
@@ -22,23 +19,51 @@ function parseNumber(text) {
   return m ? parseFloat(m[0].replace(',', '.')) : null;
 }
 
+// Обычная Zentralheizung не указывает, чем топят и где греют воду.
+function energyInfo(fields, description = '') {
+  const fuel =
+    fields['Wesentliche Energieträger'] ||
+    fields.Energieträger ||
+    fields['Energiequelle'] ||
+    fields.Heizungsart ||
+    fields.Heizung ||
+    '';
+  const tokens = (s) =>
+    s.match(/\b(?:fernw[aä]rme|erdgas|gasheizung|gasetagenheizung|heizöl|ölheizung|gas)\b/gi) || [];
+  const explicit = tokens(fuel);
+  const heatingType = (explicit.length ? explicit : tokens(description)).join(' ') || fuel || null;
+  const water = fields.Warmwasser || fields.Warmwasserbereitung || fields.Warmwasserversorgung;
+  const text = (water ? 'Warmwasser: ' + water + '. ' : '') + description;
+  const local =
+    /\b(?:durchlauferhitzer|warmwasserboiler|dezentrale[rs]? warmwasser)|warmwasser(?:bereitung|versorgung)?[\s:,-]*(?:dezentral|über (?:einen )?boiler)/i.test(
+      text,
+    );
+  const central = /\bzentrale[rs]? warmwasser|warmwasser(?:bereitung|versorgung)?[\s:,-]*zentral\b/i.test(
+    text,
+  );
+  return { heatingType, hotWater: local === central ? null : local ? 'local' : 'central' };
+}
+
 // --- ImmoScout24: мобильный API (тот же, что использует Fredy) ---
 
 const IS24_URL =
   'https://api.mobile.immobilienscout24.de/search/list?searchType=region&realestatetype=apartmentrent' +
   '&geocodes=%2Fde%2Fmecklenburg-vorpommern%2Frostock' +
-  `&price=-${MAX_KALT}.0&pricetype=rentpermonth&sorting=-firstactivation&pagenumber=1`;
+  `&price=-{max}.0&pricetype=rentpermonth&sorting=-firstactivation&pagenumber=1`;
 
-export async function fetchImmoscout(page = 1) {
-  const r = await requestSite(IS24_URL.replace('pagenumber=1', 'pagenumber=' + page), {
-    method: 'POST',
-    headers: {
-      'User-Agent': 'ImmoScout_28.1_26.5.2_._',
-      Accept: 'application/json',
-      'Content-Type': 'application/json',
+export async function fetchImmoscout(page = 1, limit = SEARCH.bruttokaltLimit) {
+  const r = await requestSite(
+    IS24_URL.replace('{max}', Math.ceil(limit)).replace('pagenumber=1', 'pagenumber=' + page),
+    {
+      method: 'POST',
+      headers: {
+        'User-Agent': 'ImmoScout_28.1_26.5.2_._',
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ supportedResultListType: [], userData: {} }),
     },
-    body: JSON.stringify({ supportedResultListType: [], userData: {} }),
-  });
+  );
   if (!r.ok) throw new SourceError(`HTTP ${r.status}`);
   const data = await r.json().catch(() => null);
   if (!data || !Array.isArray(data.resultListItems)) throw new SourceError('неожиданный ответ API');
@@ -80,11 +105,16 @@ export async function enrichImmoscout(listing) {
   const fields = {};
   for (const section of data?.sections || []) {
     for (const a of section.attributes || []) {
-      if (a.label && (a.text || a.value)) fields[a.label.replace(/:$/, '').trim()] = String(a.text || a.value);
+      if (a.label && (a.text || a.value))
+        fields[a.label.replace(/:$/, '').trim()] = String(a.text || a.value);
     }
   }
   const nkIncludesHeating = /^ja/i.test(fields['Heizkosten in Nebenkosten enthalten'] || '');
   const heatingText = fields['Heizkosten'] || '';
+  const description = [fields['Objektbeschreibung'], fields['Ausstattung'], fields['Sonstiges']]
+    .filter(Boolean)
+    .join(' ')
+    .slice(0, 2000);
   return {
     ...listing,
     nk: parseNumber(fields['Nebenkosten']),
@@ -94,12 +124,9 @@ export async function enrichImmoscout(listing) {
     heating: /\d/.test(heatingText) ? parseNumber(heatingText) : null,
     warm: parseNumber(fields['Gesamtmiete']) ?? listing.warm,
     deposit: fields['Kaution oder Genossenschaftsanteile'] || fields['Kaution'] || null,
-    heatingType: fields['Wesentliche Energieträger'] || fields['Heizungsart'] || null,
+    ...energyInfo(fields, description),
     yearBuilt: fields['Baujahr'] || null,
-    description: [fields['Objektbeschreibung'], fields['Ausstattung'], fields['Sonstiges']]
-      .filter(Boolean)
-      .join(' ')
-      .slice(0, 2000),
+    description,
   };
 }
 
@@ -107,7 +134,7 @@ export async function enrichImmoscout(listing) {
 
 const KA_URL =
   'https://www.kleinanzeigen.de/s-wohnung-mieten/rostock/anzeige:angebote/sortierung:neuste/' +
-  `preis::${SEARCH.discoveryMax}/c203l137`;
+  `preis::{max}/c203l137`;
 
 // Текст первого элемента внутри фрагмента HTML, который подходит под шаблон (например, «37 m² · 2 Zi.»).
 // Ищем только между тегами: так дешевле, чем очищать весь HTML (на бесплатном тарифе 10 мс CPU).
@@ -158,8 +185,9 @@ export function listingCosts(price, text) {
   };
 }
 
-export async function fetchKleinanzeigen(page = 1) {
-  const url = page === 1 ? KA_URL : KA_URL.replace('/c203l137', '/seite:' + page + '/c203l137');
+export async function fetchKleinanzeigen(page = 1, limit = SEARCH.bruttokaltLimit) {
+  const searchUrl = KA_URL.replace('{max}', Math.max(SEARCH.discoveryMax, Math.ceil(limit)));
+  const url = page === 1 ? searchUrl : searchUrl.replace('/c203l137', '/seite:' + page + '/c203l137');
   const r = await requestSite(url, {
     headers: { 'User-Agent': BROWSER_UA, 'Accept-Language': 'de-DE,de;q=0.9' },
   });
@@ -214,20 +242,27 @@ export async function fetchKleinanzeigen(page = 1) {
 export function parseKaDetails(l, html) {
   if (!html.includes('id="viewad-title"')) return { ...l, retryDetails: true };
   const fields = {};
-  for (const m of html.matchAll(/<li class="addetailslist--detail">\s*([^<]+)<span[^>]*>\s*([^<]+)<\/span>/g)) {
+  for (const m of html.matchAll(
+    /<li class="addetailslist--detail">\s*([^<]+)<span[^>]*>\s*([^<]+)<\/span>/g,
+  )) {
     fields[m[1].trim()] = decodeEntities(m[2].trim());
   }
   const raw = html.match(/<p id="viewad-description-text"[^>]*>([\s\S]*?)<\/p>/)?.[1];
   const description = raw
     ? decodeEntities(raw.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ')).slice(0, 3000)
     : l.description;
-  const nk = parseNumber(fields.Nebenkosten) ?? l.nk;
-  const heating = parseNumber(fields.Heizkosten) ?? l.heating;
-  const warm = parseNumber(fields.Warmmiete) ?? l.warm;
+  const costs = listingCosts(null, description || '');
+  const nk = parseNumber(fields.Nebenkosten) ?? costs.nk ?? l.nk;
+  const heating = parseNumber(fields.Heizkosten) ?? costs.heating ?? l.heating;
+  const warm = parseNumber(fields.Warmmiete) ?? costs.warm ?? l.warm;
   const amount = parseNumber(html.match(/id="viewad-price"[^>]*>([^<]+)/)?.[1]) ?? l.unknownPrice;
   // Вычитаем отопление только когда отдельные положительные суммы сходятся до цента.
-  const split = [nk, heating, warm, amount].every((v) => v > 0) && Math.abs(amount + nk + heating - warm) < 0.01;
-  const kalt = split ? amount : l.kalt;
+  const base = parseNumber(fields.Kaltmiete) ?? costs.kalt ?? l.kalt;
+  const candidate = base ?? amount;
+  const split =
+    [nk, heating, warm, candidate].every((v) => v > 0) &&
+    Math.round((candidate + nk + heating) * 100) === Math.round(warm * 100);
+  const kalt = split ? candidate : base;
   return {
     ...l,
     description,
@@ -236,7 +271,10 @@ export function parseKaDetails(l, html) {
     warm,
     kalt,
     unknownPrice: warm == null && kalt == null ? amount : null,
-    nkIncludesHeating: !split && (fields.Nebenkosten != null || l.nkIncludesHeating),
+    nkIncludesHeating: !split,
+    ...energyInfo(fields, description),
+    rooms: parseNumber(fields.Zimmer) ?? l.rooms,
+    size: parseNumber(fields.Wohnfläche) ?? l.size,
     availableFrom: fields['Verfügbar ab'] || l.availableFrom,
     deposit: fields['Kaution / Genoss.-Anteile'] || null,
   };
@@ -317,7 +355,8 @@ export async function fetchNeueRostocker() {
   const r = await requestSite(`${NR_BASE}/wohnungsangebote.html`, { headers: { 'User-Agent': BROWSER_UA } });
   if (!r.ok) throw new SourceError(`HTTP ${r.status}`);
   const html = await r.text();
-  if (!html.includes('tx_nrivmapi_apartmentlist')) throw new SourceError('нет списка квартир (сайт изменился?)');
+  if (!html.includes('tx_nrivmapi_apartmentlist'))
+    throw new SourceError('нет списка квартир (сайт изменился?)');
 
   // Каждая квартира начинается с <h2><a href="...action%5D=show...object%5D=ID...">Район - Улица</a></h2>
   const heads = [
@@ -339,6 +378,8 @@ export async function fetchNeueRostocker() {
       description: '',
       kalt: parseNumber(f['Grundnutzungsgebühr']),
       nk: parseNumber(f['Nebenkosten']),
+      heating: parseNumber(f['Heizkosten']),
+      ...energyInfo(f),
       warm: parseNumber(f['Gesamtnutzungsgebühr']),
       size: parseNumber(f['Größe']),
       rooms: parseNumber(f['Zimmer']),
@@ -388,7 +429,9 @@ export async function fetchFides() {
       id: `fides:${href}`,
       source: 'FIDES',
       allowNoPrice: true,
-      title: decodeEntities((around.match(/(\d[\d,]*\s*-?\s*Zimmer[^.€]{0,60})/) || [])[1] || 'Wohnung FIDES'),
+      title: decodeEntities(
+        (around.match(/(\d[\d,]*\s*-?\s*Zimmer[^.€]{0,60})/) || [])[1] || 'Wohnung FIDES',
+      ),
       description: '',
       kalt: parseNumber((around.match(/(\d[\d.]*,\d{2}|\d+)\s*(€|EUR)/) || [])[1]),
       warm: null,
@@ -433,7 +476,8 @@ function localAmount(value) {
 const UNION = 'https://union-rostock.de';
 export async function fetchUnion() {
   const r = await requestSite(
-    UNION + '/wp-admin/admin-ajax.php?action=emk_immosearch_api&endpoint=list&search=true&object_type=wohnung',
+    UNION +
+      '/wp-admin/admin-ajax.php?action=emk_immosearch_api&endpoint=list&search=true&object_type=wohnung',
   );
   if (!r.ok) throw new SourceError('HTTP ' + r.status);
   const data = await r.json();

@@ -1,23 +1,22 @@
 // Все настройки поиска в одном месте.
 
-// Главный критерий — официальный порог Hanse-Jobcenter Rostock для 1 человека
-// (таблица города от 01.01.2024): Kaltmiete + Nebenkosten без отопления (Bruttokalt) ≤ 481,80 €.
-// Ориентир расходов на отопление, без гарантии одобрения. для 45 м² с Fernwärme норма ≈ 79 € в месяц.
+// Росток, один человек. Персональный порог Bruttokalt хранится отдельно в SearchHub.
 export const SEARCH = {
   bruttokaltLimit: 481.8,
-  // Широкая выдача, когда тип цены не указан. Это не гарантия оплаты.
-  discoveryMax: 650,
+  discoveryMax: 650, // только запрос выдачи Kleinanzeigen, не критерий одобрения
   moveBefore: '2027-03-01',
   requireNoWbs: true,
-  defaultArea: 45,
-  allowUnknownPrice: true,
+  minRooms: 1,
+  maxRooms: 2,
+  preferredMinArea: 30,
+  preferredMaxArea: 55,
 };
 
-export const JOBCENTER = {
-  bruttokaltLimit: SEARCH.bruttokaltLimit,
-  // Норма отопления, € за м² в год (Bundesheizspiegel 2023, центральная горячая вода).
-  heatingPerSqmYear: { Fernwärme: 21.0, Erdgas: 30.4, Gas: 30.4, Heizöl: 28.8, Öl: 28.8 },
-  defaultHeatingPerSqmYear: 21.0,
+// Евро за м² в год. Городская таблица KdU от 01.01.2024, нагрев воды.
+export const HEATING = {
+  Fernwärme: { central: 21, local: 17.5 },
+  Erdgas: { central: 30.4, local: 26.9 },
+  Heizöl: { central: 28.8, local: 25.3 },
 };
 
 // Приоритет — только для порядка и пометки ⭐ в сообщениях, на отбор не влияет.

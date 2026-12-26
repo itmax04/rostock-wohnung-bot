@@ -2,10 +2,10 @@ import { week } from './assist.js';
 import { receiveMail } from './mail.js';
 import { scan } from './scanner.js';
 import { SOURCES } from './sources.js';
-import { jobcenterCheck, heatingCheck, scamSignals, priority } from './filters.js';
+import { loadLimit, euros, jobcenterCheck, heatingCheck, scamSignals, priority } from './filters.js';
 import { sendText, sendListing, escapeHtml } from './telegram.js';
 import { loadMatches, saveMatches, listingKeyboard } from './store.js';
-import { handleUpdate, setupTelegram, activitySummary } from './commands.js';
+import { syncCommands, handleUpdate, setupTelegram, activitySummary } from './commands.js';
 import { ZERO_RESULTS_ALERT_HOURS, DAILY_REPORT_HOUR } from './config.js';
 
 // Лёгкие сайты (WIRO, Neue Rostocker, FIDES) проверяются в одном запуске друг за другом.
@@ -56,19 +56,27 @@ function berlinHourMinute(date = new Date()) {
 
 function berlinTime(ts) {
   return ts
-    ? new Date(ts).toLocaleString('de-DE', { timeZone: 'Europe/Berlin', dateStyle: 'short', timeStyle: 'short' })
+    ? new Date(ts).toLocaleString('de-DE', {
+        timeZone: 'Europe/Berlin',
+        dateStyle: 'short',
+        timeStyle: 'short',
+      })
     : '—';
 }
 
-export function formatListing(listing, district) {
+export function formatListing(listing, district, limit) {
   if (listing.bulletin) return '🔔 <b>' + escapeHtml(listing.source) + '</b>\n' + escapeHtml(listing.title);
 
-  const jc = jobcenterCheck(listing);
+  const jc = jobcenterCheck(listing, limit);
   const scam = scamSignals(listing);
   const facts = [
     listing.rooms != null ? `${String(listing.rooms).replace('.', ',')} Zi.` : null,
     listing.size != null ? `${String(listing.size).replace('.', ',')} m²` : null,
-    listing.kalt != null ? `${listing.kalt} € kalt` : listing.warm != null ? `${listing.warm} € gesamt` : null,
+    listing.kalt != null
+      ? `${listing.kalt} € kalt`
+      : listing.warm != null
+        ? `${listing.warm} € gesamt`
+        : null,
   ].filter(Boolean);
 
   const lines = [
@@ -78,21 +86,20 @@ export function formatListing(listing, district) {
       (listing.publishedLabel ? ' · ' + escapeHtml(listing.publishedLabel) : ''),
     `${jc.icon} <b>${escapeHtml(facts.join(' · ') || listing.title)}</b>`,
     escapeHtml(listing.title.slice(0, 150)),
-    listing.rooms >= 3 ? '🔕 Вне приоритета по комнатам' : '',
+    jc.verified ? '✅ Проходит фильтр расходов. Решение принимает Jobcenter.' : '',
     `📍 ${escapeHtml(listing.address || 'адрес не указан')}`,
     `💶 ${escapeHtml(jc.text)}`,
   ];
   const heat = heatingCheck(listing);
   if (heat) lines.push(`${heat.icon} ${escapeHtml(heat.text)}`);
-  if (listing.warm != null && listing.kalt != null)
-    lines.push(`🧾 всего в месяц (Gesamtmiete): ${listing.warm} €`);
+  if (jc.verified) lines.push('🧾 Всего с отоплением ' + euros(listing.kalt + listing.nk + listing.heating));
   const building = [listing.yearBuilt ? `Baujahr ${listing.yearBuilt}` : null, listing.heatingType].filter(
     Boolean,
   );
   if (building.length) lines.push(`🏗 ${escapeHtml(building.join(' · '))}`);
   if (listing.deposit) lines.push(`🔑 Kaution/Anteile: ${escapeHtml(listing.deposit)} (уточните условия)`);
   if (listing.availableFrom) lines.push(`📅 свободна с ${escapeHtml(listing.availableFrom)}`);
-  if (listing.retryDetails) lines.push('⏳ Детали пока недоступны. Проверьте условия на сайте.');
+
   if (listing.extra) lines.push(`ℹ️ ${escapeHtml(listing.extra)}`);
   for (const s of scam) lines.push(`⚠️ <b>Осторожно:</b> ${escapeHtml(s)}`);
   lines.push(`🔗 <a href="${escapeHtml(listing.url)}">Открыть на ${escapeHtml(listing.source)}</a>`);
@@ -103,26 +110,19 @@ export async function runSource(env, key, page = 1) {
   const source = SOURCES[key];
   const state = await loadState(env, key);
   const now = Date.now();
-  const correct = async () => {
-    if (!Object.values(state.pending || {}).some((item) => item.correction)) return false;
-    await scan(env, key, source, state, [], now, formatListing, true);
-    return true;
-  };
-  if (now < state.nextTry) {
-    if (await correct()) await saveState(env, key, state);
-    return { key, paused: true };
-  }
+  if (now < state.nextTry) return { key, paused: true };
+  const limit = await loadLimit(env);
   state.stats.runs += 1;
 
   let listings;
   try {
-    listings = await source.fetch(page);
+    listings = await source.fetch(page, limit);
   } catch (e) {
-    await correct();
     state.failCount += 1;
     state.stats.errors += 1;
     state.nextTry =
-      now + (/403|429/.test(e.message) ? HOUR : Math.min(HOUR, 120000 * 2 ** Math.min(state.failCount - 1, 5)));
+      now +
+      (/403|429/.test(e.message) ? HOUR : Math.min(HOUR, 120000 * 2 ** Math.min(state.failCount - 1, 5)));
     state.lastError = /^HTTP \d+/.test(String(e.message))
       ? String(e.message).slice(0, 80)
       : 'Источник недоступен или изменил формат';
@@ -166,7 +166,7 @@ export async function runSource(env, key, page = 1) {
     state.zeroAlerted = false;
   }
 
-  const result = await scan(env, key, source, state, listings, now, formatListing);
+  const result = await scan(env, key, source, state, listings, now, formatListing, limit);
   await saveState(env, key, state);
   return result;
 }
@@ -176,6 +176,7 @@ export async function runSource(env, key, page = 1) {
  * Нужно после обновления кнопок, чтобы у старых сообщений появилось «✍️ Письмо».
  */
 async function resendActive(env) {
+  const limit = await loadLimit(env);
   let sent = 0;
   await sendText(
     env,
@@ -185,13 +186,16 @@ async function resendActive(env) {
     const state = await loadState(env, key);
     const matches = await loadMatches(env, key);
     const list = Object.values(matches)
-      .filter((m) => m.status !== 'rejected' && state.active?.[m.id])
+      .filter(
+        (m) =>
+          m.status !== 'rejected' && state.active?.[m.id] && m.verified && jobcenterCheck(m, limit).verified,
+      )
       .sort((a, b) => b.score - a.score);
     for (const m of list) {
       const listing = { ...m, title: m.title, description: '', image: null };
       const res = await sendListing(
         env,
-        formatListing(listing, m.district),
+        formatListing(listing, m.district, limit),
         null,
         listingKeyboard(m.id, m.url, m.status, null, m),
       );
@@ -255,6 +259,7 @@ export default {
 
     // Отчёт отправляет запуск ImmoScout24 в начале нужного часа.
     if (keys.includes('immoscout')) {
+      if (env.TELEGRAM_TOKEN) await syncCommands(env).catch(() => console.error('Telegram menu sync failed'));
       const { hour, minute } = berlinHourMinute(new Date(event.scheduledTime));
       if (hour === DAILY_REPORT_HOUR && minute === 0) {
         await dailyReport(env);
@@ -271,7 +276,10 @@ export default {
 
     if (url.pathname === '/mail' && request.method === 'POST') return receiveMail(request, env);
     if (url.pathname === '/telegram' && request.method === 'POST') {
-      if (!env.WEBHOOK_SECRET || request.headers.get('X-Telegram-Bot-Api-Secret-Token') !== env.WEBHOOK_SECRET) {
+      if (
+        !env.WEBHOOK_SECRET ||
+        request.headers.get('X-Telegram-Bot-Api-Secret-Token') !== env.WEBHOOK_SECRET
+      ) {
         return new Response('forbidden', { status: 403 });
       }
       try {

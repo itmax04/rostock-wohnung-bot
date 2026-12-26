@@ -17,7 +17,9 @@ for (const [key, source] of Object.entries(SOURCES)) {
     const listings = await source.fetch();
     let ok = 0,
       requests = 0;
-    console.log(`\n=== ${source.name}: ${listings.length} объявлений (${Math.round(performance.now() - t)} мс)`);
+    console.log(
+      `\n=== ${source.name}: ${listings.length} объявлений (${Math.round(performance.now() - t)} мс)`,
+    );
     for (let l of listings) {
       if (source.enrich && !rejectReason(l) && requests < (source.maxDetails || 6)) {
         l = await source.enrich(l);
@@ -27,10 +29,13 @@ for (const [key, source] of Object.entries(SOURCES)) {
       const reject = rejectReason(l);
       const district = districtOf(l);
       const p = priority(l, district);
-      if (!reject) ok += 1;
+      const check = jobcenterCheck(l);
+      if (check.verified) ok += 1;
       const verdict = reject
         ? `✗ ${reject}`
-        : `✓ ${['  ', '⭐ ', '⭐⭐'][p.score]} ${jobcenterCheck(l).icon} ${district ?? 'район?'}`;
+        : !check.verified
+          ? '🟡 ' + check.text
+          : `✓ ${['  ', '⭐ ', '⭐⭐'][p.score]} ${check.icon} ${district ?? 'район?'}`;
       const scam = scamSignals(l);
       const h = heatingCheck(l);
       console.log(
